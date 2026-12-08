@@ -3,6 +3,8 @@ package areionpq
 import (
 	"encoding/binary"
 	"runtime"
+	"runtime/debug"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
@@ -401,5 +403,132 @@ func TestFusedKernelsLeaveNoSecretInFrame(t *testing.T) {
 				t.Fatalf("[%s] TEM2SIVDecryptInPlace leaked word %#016x at offset %d", tier, word, off)
 			}
 		})
+	}
+}
+
+//go:noinline
+func syncPreemptSafePoint(depth int) int {
+	if depth <= 0 {
+		return 0
+	}
+	return syncPreemptSafePoint(depth-1) + 1
+}
+
+func TestFreshGoroutineStackNoSplitDuringWipe(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	}
+	prev := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prev)
+	runtime.GC()
+	origTier := Tier()
+	defer func() {
+		stackWipeSPHookEnabled.Store(false)
+		stackWipeSPHook.Store(nil)
+		_ = SetTier(origTier)
+	}()
+
+	var secret, nonce, m, k1, k2 [32]byte
+	secret[0] = 0x5A
+	nonce[0] = 0xA5
+	m[0] = 0x11
+	k1[0] = 0x22
+	k2[0] = 0x33
+	var sivKey [128]byte
+	sivKey[0] = 0x77
+	ad := []byte("areion-pq-pregrow-ad")
+	pt := make([]byte, 300)
+	for i := range pt {
+		pt[i] = byte(i)
+	}
+	ct, tag := TEM2SIVEncrypt(&sivKey, &nonce, ad, pt)
+
+	checkFreshGoroutine := func(t *testing.T, tier, name string, fn func()) {
+		t.Helper()
+		var spBefore, spAfter uintptr
+		var seenBefore, seenAfter bool
+		hook := func(isWipe bool, sp uintptr) {
+			if !isWipe {
+				if !seenBefore {
+					spBefore = sp
+					seenBefore = true
+				}
+			} else {
+				spAfter = sp
+				seenAfter = true
+			}
+		}
+		stackWipeSPHook.Store(&hook)
+		stackWipeSPHookEnabled.Store(true)
+		var ready, release atomic.Bool
+		var ms runtime.MemStats
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ready.Store(true)
+			for !release.Load() {
+				_ = syncPreemptSafePoint(1)
+			}
+			fn()
+		}()
+		for !ready.Load() {
+			runtime.Gosched()
+		}
+		runtime.ReadMemStats(&ms)
+		release.Store(true)
+		<-done
+		stackWipeSPHookEnabled.Store(false)
+		stackWipeSPHook.Store(nil)
+		if !seenBefore || !seenAfter {
+			t.Fatalf("[%s] %s: missing stackWipeSPHook observation (before=%v after=%v)", tier, name, seenBefore, seenAfter)
+		}
+		if spBefore != spAfter {
+			t.Fatalf("[%s] %s: stack split occurred between preGrowSoftwareStack (%#x) and wipeSoftwareStack (%#x)", tier, name, spBefore, spAfter)
+		}
+	}
+
+	tiersToTest := []string{"purego"}
+	if origTier != "purego" {
+		tiersToTest = append(tiersToTest, origTier)
+	}
+	for _, tier := range tiersToTest {
+		if err := SetTier(tier); err != nil {
+			t.Fatalf("SetTier(%s): %v", tier, err)
+		}
+		checkFreshGoroutine(t, tier, "KDFExpand", func() {
+			var out [128]byte
+			KDFExpand(secret[:], ad, out[:])
+		})
+		checkFreshGoroutine(t, tier, "TEM2SIVEncrypt", func() {
+			_, _ = TEM2SIVEncrypt(&sivKey, &nonce, ad, pt)
+		})
+		checkFreshGoroutine(t, tier, "TEM2SIVDecrypt", func() {
+			_, _ = TEM2SIVDecrypt(&sivKey, &nonce, ad, ct, &tag)
+		})
+		checkFreshGoroutine(t, tier, "GF256FieldMul", func() {
+			_ = GF256FieldMul(&k1, &k2)
+		})
+		checkFreshGoroutine(t, tier, "SLHExpandSeed256", func() {
+			_, _ = SLHExpandSeed256(&k1, &k2)
+		})
+		checkFreshGoroutine(t, tier, "faestKeygen128Core", func() {
+			_, _ = faestKeygen128Core(&secret)
+		})
+		if tier == "purego" {
+			checkFreshGoroutine(t, tier, "ExtractWitness256", func() {
+				var c [32]byte
+				var w [288]byte
+				ExtractWitness256(&c, &w, &m, &k1, &k2)
+			})
+			checkFreshGoroutine(t, tier, "ExtractWitnessEM2_256", func() {
+				var c [32]byte
+				var w [576]byte
+				ExtractWitnessEM2_256(&c, &w, &m, &k1, &k2)
+			})
+			checkFreshGoroutine(t, tier, "GF128Mul", func() {
+				var a, b [16]byte
+				_ = GF128Mul(&a, &b)
+			})
+		}
 	}
 }

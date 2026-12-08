@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"runtime"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/everanium/areion"
 )
@@ -13,14 +15,45 @@ import (
 type bsState [8]uint64
 
 const (
-	bsByte0Mask = 0x0101010101010101
+	bsByte0Mask               = 0x0101010101010101
+	softwareStackPreGrowWords = 2048 // 16 KiB touch: pre-grows fresh goroutine stack to 32 KiB upfront
+	softwareStackWipeWords    = 512  // 4 KiB scrub: covers composite and software fallback frames
+)
+
+// stackWipeSPHook is enabled only during TestFreshGoroutineStackNoSplitDuringWipe
+// to verify that preGrowSoftwareStack and wipeSoftwareStack execute at identical
+// stack addresses without triggering runtime.morestack mid-wipe.
+var (
+	stackWipeSPHookEnabled atomic.Bool
+	stackWipeSPHook        atomic.Pointer[func(isWipe bool, sp uintptr)]
 )
 
 //go:noinline
+func fireStackWipeSPHook(isWipe bool, topWord *uint64) {
+	if h := stackWipeSPHook.Load(); h != nil {
+		(*h)(isWipe, uintptr(unsafe.Pointer(topWord)))
+	}
+}
+
+//go:noinline
+func preGrowSoftwareStack() {
+	var frame [softwareStackPreGrowWords]uint64
+	frame[0] = 0
+	frame[len(frame)-1] = 0
+	runtime.KeepAlive(&frame)
+	if stackWipeSPHookEnabled.Load() {
+		fireStackWipeSPHook(false, &frame[len(frame)-1])
+	}
+}
+
+//go:noinline
 func wipeSoftwareStack() {
-	var frame [128]uint64
+	var frame [softwareStackWipeWords]uint64
 	clear(frame[:])
 	runtime.KeepAlive(&frame)
+	if stackWipeSPHookEnabled.Load() {
+		fireStackWipeSPHook(true, &frame[len(frame)-1])
+	}
 }
 
 func bsPrepWord(u uint64) uint64 {
@@ -382,6 +415,7 @@ func extractWitness256SoftwareBody(c *[32]byte, w *[288]byte, m, k1, k2 *[32]byt
 // extractWitness256Software extracts the 32-byte ciphertext c and 288-byte
 // 9-round S-box witness w for 10-round Areion-256 in constant-time bitsliced software.
 func extractWitness256Software(c *[32]byte, w *[288]byte, m, k1, k2 *[32]byte, rc *[10][16]byte) {
+	preGrowSoftwareStack()
 	extractWitness256SoftwareBody(c, w, m, k1, k2, rc)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -479,6 +513,7 @@ func verifyWitness256Internal(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10][16]
 		clobberScratchGPRs()
 		return diff == 0
 	}
+	preGrowSoftwareStack()
 	ok := verifyWitness256SoftwareBody(m, c, k1, k2, w, rc)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -526,6 +561,7 @@ func gf128MulCore(out, a, b *[16]byte) {
 }
 
 func gf128MulSoftware(out, a, b *[16]byte) {
+	preGrowSoftwareStack()
 	gf128MulCore(out, a, b)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -550,6 +586,7 @@ func gf128PolyMACSoftwareBody(acc *[16]byte, a, b []byte, chi *[16]byte) {
 }
 
 func gf128PolyMACSoftware(acc *[16]byte, a, b []byte, chi *[16]byte) {
+	preGrowSoftwareStack()
 	gf128PolyMACSoftwareBody(acc, a, b, chi)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -572,6 +609,7 @@ func gf128PolyMACBlocksSoftwareBody(acc *[16]byte, a, b [][16]byte, chi *[16]byt
 }
 
 func gf128PolyMACBlocksSoftware(acc *[16]byte, a, b [][16]byte, chi *[16]byte) {
+	preGrowSoftwareStack()
 	gf128PolyMACBlocksSoftwareBody(acc, a, b, chi)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -594,6 +632,7 @@ func voleXorRowCore(dst, src []byte) {
 }
 
 func voleXorRowSoftware(dst, src []byte) {
+	preGrowSoftwareStack()
 	voleXorRowCore(dst, src)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -651,6 +690,7 @@ func slhWOTSChain256x4SoftwareBody(out *[4][32]byte, in *[4][32]byte, adrs *[4][
 }
 
 func slhWOTSChain256x4Software(out *[4][32]byte, in *[4][32]byte, adrs *[4][32]byte, kpub1, kpub2 *[32]byte, startStep, steps int) {
+	preGrowSoftwareStack()
 	slhWOTSChain256x4SoftwareBody(out, in, adrs, kpub1, kpub2, startStep, steps)
 	wipeSoftwareStack()
 	clobberScratchGPRs()

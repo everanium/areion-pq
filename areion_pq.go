@@ -133,6 +133,7 @@ func gf256FieldMulBody(out, a, b *[32]byte) {
 // GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + alpha) where alpha = x^7 + x^2 + x + 1 (0x87).
 func GF256FieldMul(a, b *[32]byte) [32]byte {
 	var out [32]byte
+	preGrowSoftwareStack()
 	gf256FieldMulBody(&out, a, b)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -170,6 +171,7 @@ func mulOrtho256Body(out, t, k *[32]byte) {
 // K -> K ⊕ MulOrtho256(T, K) are both bijections on {0,1}^256.
 func MulOrtho256(t, k *[32]byte) [32]byte {
 	var out [32]byte
+	preGrowSoftwareStack()
 	mulOrtho256Body(&out, t, k)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -195,6 +197,7 @@ func orthoSigma256Body(out, k *[32]byte) {
 // on a 32-byte key K. Both sigma and id ⊕ sigma are invertible linear bijections.
 func OrthoSigma256(k *[32]byte) [32]byte {
 	var out [32]byte
+	preGrowSoftwareStack()
 	orthoSigma256Body(&out, k)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -254,6 +257,7 @@ func ExtractWitnessEM2_256(c *[32]byte, w *[576]byte, m, k1, k2 *[32]byte) {
 		clobberScratchGPRs()
 		return
 	}
+	preGrowSoftwareStack()
 	extractWitnessEM2_256SoftwareBody(c, w, m, k1, k2)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -318,6 +322,7 @@ func VerifyWitnessEM2_256(m, c, k1, k2 *[32]byte, w *[576]byte) bool {
 		clobberScratchGPRs()
 		return diff == 0
 	}
+	preGrowSoftwareStack()
 	ok := verifyWitnessEM2_256SoftwareBody(m, c, k1, k2, w)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -466,6 +471,7 @@ func kdfExpandBody(secret, context, dst []byte) {
 // KDFExpand absorbs secret and context via a DM512 sponge and expands
 // arbitrary-length pseudorandom key material into dst using SoEM512x4.
 func KDFExpand(secret, context, dst []byte) {
+	preGrowSoftwareStack()
 	kdfExpandBody(secret, context, dst)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -631,6 +637,7 @@ func tem2SIVEncryptInPlaceBody(tagOut *[32]byte, key *[128]byte, nonce *[32]byte
 // TEM2SIVEncryptInPlace encrypts plaintext into dst (which must have length >= len(plaintext)
 // and may alias plaintext) under a 128-byte key and 32-byte nonce, returning the 32-byte SIV tag.
 func TEM2SIVEncryptInPlace(key *[128]byte, nonce *[32]byte, ad, dst, plaintext []byte) (tag [32]byte) {
+	preGrowSoftwareStack()
 	tem2SIVEncryptInPlaceBody(&tag, key, nonce, ad, dst, plaintext)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -725,6 +732,7 @@ func tem2SIVDecryptInPlaceBody(key *[128]byte, nonce *[32]byte, ad, dst, ciphert
 // and may alias ciphertext) and verifies tag in constant time. On authentication failure,
 // dst[0:len(ciphertext)] is zeroized and false is returned.
 func TEM2SIVDecryptInPlace(key *[128]byte, nonce *[32]byte, ad, dst, ciphertext []byte, tag *[32]byte) bool {
+	preGrowSoftwareStack()
 	ok := tem2SIVDecryptInPlaceBody(key, nonce, ad, dst, ciphertext, tag)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -898,6 +906,7 @@ func slhExpandSeed128Body(kPub, kSK *[64]byte, pkSeed, skSeed *[16]byte) {
 
 // SLHExpandSeed128 expands 16-byte PK.seed and SK.seed into 64-byte K_pub and K_sk.
 func SLHExpandSeed128(pkSeed, skSeed *[16]byte) (kPub, kSK [64]byte) {
+	preGrowSoftwareStack()
 	slhExpandSeed128Body(&kPub, &kSK, pkSeed, skSeed)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -949,6 +958,7 @@ func slhExpandSeed256Body(kPub, kSK *[64]byte, pkSeed, skSeed *[32]byte) {
 
 // SLHExpandSeed256 expands 32-byte PK.seed and SK.seed into 64-byte K_pub and K_sk.
 func SLHExpandSeed256(pkSeed, skSeed *[32]byte) (kPub, kSK [64]byte) {
+	preGrowSoftwareStack()
 	slhExpandSeed256Body(&kPub, &kSK, pkSeed, skSeed)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -1792,6 +1802,7 @@ func slhKeygenCoreBody(p *slhParams, seed, pk, sk []byte) {
 }
 
 func slhKeygenCore(p *slhParams, seed, pk, sk []byte) {
+	preGrowSoftwareStack()
 	slhKeygenCoreBody(p, seed, pk, sk)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -1860,6 +1871,7 @@ func slhSignCoreBody(p *slhParams, sk, msg, optRand, sigOut []byte) {
 }
 
 func slhSignCore(p *slhParams, sk, msg, optRand, sigOut []byte) {
+	preGrowSoftwareStack()
 	slhSignCoreBody(p, sk, msg, optRand, sigOut)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -1908,6 +1920,7 @@ func slhVerifyCoreBody(p *slhParams, pk, msg, sig []byte) bool {
 }
 
 func slhVerifyCore(p *slhParams, pk, msg, sig []byte) bool {
+	preGrowSoftwareStack()
 	ok := slhVerifyCoreBody(p, pk, msg, sig)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -2133,6 +2146,7 @@ func faestKeygen128CoreBody(pk *[48]byte, sk *[64]byte, seed *[32]byte) {
 }
 
 func faestKeygen128Core(seed *[32]byte) (pk [48]byte, sk [64]byte) {
+	preGrowSoftwareStack()
 	faestKeygen128CoreBody(&pk, &sk, seed)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -2177,6 +2191,7 @@ func faestKeygen256CoreBody(pk *[64]byte, sk *[96]byte, seed *[64]byte, isEM2 bo
 }
 
 func faestKeygen256Core(seed *[64]byte, isEM2 bool) (pk [64]byte, sk [96]byte) {
+	preGrowSoftwareStack()
 	faestKeygen256CoreBody(&pk, &sk, seed, isEM2)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -3403,6 +3418,7 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 }
 
 func faestSignCore(p *faestParams, sk, msg, optRand, sigOut []byte) {
+	preGrowSoftwareStack()
 	faestSignCoreBody(p, sk, msg, optRand, sigOut)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
@@ -3636,6 +3652,7 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 }
 
 func faestVerifyCore(p *faestParams, pk, msg, sig []byte) bool {
+	preGrowSoftwareStack()
 	ok := faestVerifyCoreBody(p, pk, msg, sig)
 	wipeSoftwareStack()
 	clobberScratchGPRs()
