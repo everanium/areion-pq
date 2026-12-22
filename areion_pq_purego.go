@@ -38,7 +38,9 @@ func fireStackWipeSPHook(isWipe bool, topWord *uint64) {
 //go:noinline
 func preGrowSoftwareStack() {
 	var frame [softwareStackPreGrowWords]uint64
-	frame[0] = 0
+	for i := 0; i < len(frame); i += 512 {
+		frame[i] = 0
+	}
 	frame[len(frame)-1] = 0
 	runtime.KeepAlive(&frame)
 	if stackWipeSPHookEnabled.Load() {
@@ -49,7 +51,9 @@ func preGrowSoftwareStack() {
 //go:noinline
 func wipeSoftwareStack() {
 	var frame [softwareStackWipeWords]uint64
-	clear(frame[:])
+	for i := 0; i < len(frame); i++ {
+		frame[i] = 0
+	}
 	runtime.KeepAlive(&frame)
 	if stackWipeSPHookEnabled.Load() {
 		fireStackWipeSPHook(true, &frame[len(frame)-1])
@@ -441,7 +445,7 @@ func ctDiff288(a, b *[288]byte) uint64 {
 }
 
 //go:noinline
-func verifyWitness256SoftwareBody(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10][16]byte) bool {
+func verifyWitness256SoftwareDiff(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10][16]byte) byte {
 	var x0, x1, a, b, aNext, bNext, t, xLayer1, sLayer1, xLayer2, sLayer2, tmpMC, tmpIMC [16]byte
 	for i := 0; i < 16; i++ {
 		x0[i] = m[i] ^ k1[i]
@@ -497,6 +501,12 @@ func verifyWitness256SoftwareBody(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10]
 		}
 	}
 
+	return diff
+}
+
+//go:noinline
+func verifyWitness256SoftwareBody(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10][16]byte) bool {
+	diff := verifyWitness256SoftwareDiff(m, c, k1, k2, w, rc)
 	return subtle.ConstantTimeByteEq(diff, 0) == 1
 }
 
@@ -505,13 +515,15 @@ func verifyWitness256Internal(m, c, k1, k2 *[32]byte, w *[288]byte, rc *[10][16]
 		var cExp [32]byte
 		var wExp [288]byte
 		dispatchExtractWitness256(&cExp, &wExp, m, k1, k2, rc)
-		diff := ctDiff32(c, &cExp) | ctDiff288(w, &wExp)
+		eq := hwCtEqBlocks32Asm(&c[0], &cExp[0], 1) & hwCtEqBlocks32Asm(&w[0], &wExp[0], 9)
+		ok := eq == 1
+		eq = 0
 		clear(cExp[:])
 		clear(wExp[:])
 		runtime.KeepAlive(&cExp)
 		runtime.KeepAlive(&wExp)
 		clobberScratchGPRs()
-		return diff == 0
+		return ok
 	}
 	preGrowSoftwareStack()
 	ok := verifyWitness256SoftwareBody(m, c, k1, k2, w, rc)

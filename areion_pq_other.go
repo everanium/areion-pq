@@ -6,6 +6,10 @@ func hasHardwareExtractWitness256() bool {
 	return false
 }
 
+func hwXor32Asm(_, _, _ *[32]byte) {}
+
+func hwCtEqBlocks32Asm(_, _ *byte, _ int) uint64 { return 0 }
+
 func dispatchExtractWitness256(c *[32]byte, w *[288]byte, m, k1, k2 *[32]byte, rc *[10][16]byte) {
 	extractWitness256Software(c, w, m, k1, k2, rc)
 }

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/everanium/areion"
+	areionpq "github.com/everanium/areion-pq"
 )
 
 func clmul64(a, b uint64) (lo, hi uint64) {
@@ -423,39 +424,90 @@ func qsEvalSBoxGate256Ref(
 
 // --- Track 3: Reference TEM2SIVEncrypt / TEM2SIVDecrypt ---
 
-func tem2SIVTagRef(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) [32]byte {
-	var acc [64]byte
-	copy(acc[0:32], nonce[:])
-	binary.LittleEndian.PutUint64(acc[32:40], uint64(len(ad)))
-	binary.LittleEndian.PutUint64(acc[40:48], uint64(len(plaintext)))
-	binary.LittleEndian.PutUint64(acc[48:56], 0x54454D3253495630)
-	acc = areion.SoEM512(key, &acc)
+func gf512Mul2Ref(w *[8]uint64) {
+	top := w[7] >> 63
+	w[7] = (w[7] << 1) | (w[6] >> 63)
+	w[6] = (w[6] << 1) | (w[5] >> 63)
+	w[5] = (w[5] << 1) | (w[4] >> 63)
+	w[4] = (w[4] << 1) | (w[3] >> 63)
+	w[3] = (w[3] << 1) | (w[2] >> 63)
+	w[2] = (w[2] << 1) | (w[1] >> 63)
+	w[1] = (w[1] << 1) | (w[0] >> 63)
+	w[0] = (w[0] << 1) ^ ((uint64(0) - top) & 0x125)
+}
 
-	idx := uint64(0)
-	for off := 0; off < len(ad); off += 64 {
-		var blk [64]byte
-		copy(blk[:], ad[off:min(off+64, len(ad))])
-		binary.LittleEndian.PutUint64(blk[0:8], binary.LittleEndian.Uint64(blk[0:8])^idx)
-		binary.LittleEndian.PutUint64(blk[8:16], binary.LittleEndian.Uint64(blk[8:16])^0x4144000000000001)
-		mac := areion.SoEM512(key, &blk)
-		for i := 0; i < 64; i++ {
-			acc[i] ^= mac[i]
-		}
-		idx++
+func gf512EnsureNonzeroRef(w *[8]uint64) {
+	z := w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]
+	isZero := ((z | (uint64(0) - z)) >> 63) ^ 1
+	w[0] |= isZero
+}
+
+func tem2SIVTagRef(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) [32]byte {
+	var init0, init1, init2, init3 [64]byte
+	copy(init0[0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init0[32:40], uint64(len(ad)))
+	binary.LittleEndian.PutUint64(init0[40:48], uint64(len(plaintext)))
+	binary.LittleEndian.PutUint64(init0[48:56], 0x54454D3253495630)
+
+	copy(init1[0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init1[48:56], 0x54454D3253495641)
+	binary.LittleEndian.PutUint64(init1[56:64], 0x4144000000000001)
+
+	copy(init2[0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init2[48:56], 0x54454D3253495650)
+	binary.LittleEndian.PutUint64(init2[56:64], 0x5054000000000002)
+
+	copy(init3[0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init3[32:40], uint64(len(ad)))
+	binary.LittleEndian.PutUint64(init3[40:48], uint64(len(plaintext)))
+	binary.LittleEndian.PutUint64(init3[48:56], 0x54454D3253495646)
+	binary.LittleEndian.PutUint64(init3[56:64], 0x46494E0000000003)
+
+	out0 := areion.SoEM512(key, &init0)
+	out1 := areion.SoEM512(key, &init1)
+	out2 := areion.SoEM512(key, &init2)
+	out3 := areion.SoEM512(key, &init3)
+
+	var acc, deltaAD, deltaPT, finMask [8]uint64
+	for k := 0; k < 8; k++ {
+		acc[k] = binary.LittleEndian.Uint64(out0[8*k : 8*(k+1)])
+		deltaAD[k] = binary.LittleEndian.Uint64(out1[8*k : 8*(k+1)])
+		deltaPT[k] = binary.LittleEndian.Uint64(out2[8*k : 8*(k+1)])
+		finMask[k] = binary.LittleEndian.Uint64(out3[8*k : 8*(k+1)])
 	}
-	idx = 0
-	for off := 0; off < len(plaintext); off += 64 {
-		var blk [64]byte
-		copy(blk[:], plaintext[off:min(off+64, len(plaintext))])
-		binary.LittleEndian.PutUint64(blk[0:8], binary.LittleEndian.Uint64(blk[0:8])^idx)
-		binary.LittleEndian.PutUint64(blk[8:16], binary.LittleEndian.Uint64(blk[8:16])^0x5054000000000002)
-		mac := areion.SoEM512(key, &blk)
-		for i := 0; i < 64; i++ {
-			acc[i] ^= mac[i]
+	gf512EnsureNonzeroRef(&deltaAD)
+	gf512EnsureNonzeroRef(&deltaPT)
+
+	absorb := func(data []byte, delta *[8]uint64) {
+		for off := 0; off < len(data); off += 64 {
+			var blk [64]byte
+			rem := min(64, len(data)-off)
+			copy(blk[:rem], data[off:off+rem])
+			gf512Mul2Ref(delta)
+			if rem < 64 {
+				blk[rem] = 0x80
+				gf512Mul2Ref(delta)
+			}
+			for k := 0; k < 8; k++ {
+				w := binary.LittleEndian.Uint64(blk[8*k:8*(k+1)]) ^ delta[k]
+				binary.LittleEndian.PutUint64(blk[8*k:8*(k+1)], w)
+			}
+			mac := areion.SoEM512(key, &blk)
+			gf512Mul2Ref(&acc)
+			for k := 0; k < 8; k++ {
+				acc[k] ^= binary.LittleEndian.Uint64(mac[8*k : 8*(k+1)])
+			}
 		}
-		idx++
 	}
-	return areion.DM512(&acc)
+
+	absorb(ad, &deltaAD)
+	absorb(plaintext, &deltaPT)
+
+	var accBytes [64]byte
+	for k := 0; k < 8; k++ {
+		binary.LittleEndian.PutUint64(accBytes[8*k:8*(k+1)], acc[k]^finMask[k])
+	}
+	return areion.DM512(&accBytes)
 }
 
 func tem2SIVEncryptRef(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) (ciphertext []byte, tag [32]byte) {
@@ -847,6 +899,25 @@ func runVOLECheck(quick bool) {
 		pt[i] = byte(1 + rng.IntN(255))
 	}
 	ct, tag := tem2SIVEncryptRef(&key128, &nonce32, ad, pt)
+	ctProd, tagProd := areionpq.TEM2SIVEncrypt(&key128, &nonce32, ad, pt)
+	if tagProd != tag || string(ctProd) != string(ct) {
+		panic("TEM2SIV reference/library mismatch")
+	}
+	for _, pair := range [][2]int{{0, 0}, {64, 128}, {65, 257}, {300, 520}} {
+		adBuf := make([]byte, pair[0])
+		ptBuf := make([]byte, pair[1])
+		for i := range adBuf {
+			adBuf[i] = byte(0x31 + i*7)
+		}
+		for i := range ptBuf {
+			ptBuf[i] = byte(0x59 + i*11)
+		}
+		cRef, tRef := tem2SIVEncryptRef(&key128, &nonce32, adBuf, ptBuf)
+		cLib, tLib := areionpq.TEM2SIVEncrypt(&key128, &nonce32, adBuf, ptBuf)
+		if tLib != tRef || string(cLib) != string(cRef) {
+			panic("TEM2SIV multi-block boundary reference/library mismatch")
+		}
+	}
 	decPt, ok := tem2SIVDecryptRef(&key128, &nonce32, ad, ct, &tag)
 	if !ok || string(decPt) != string(pt) {
 		panic("TEM2SIV roundtrip failed")

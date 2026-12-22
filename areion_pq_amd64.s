@@ -794,6 +794,72 @@ dumpDone:
 	XORQ R15, R15
 	RET
 
+// func hwXor32Asm(dst, a, b *[32]byte)
+TEXT ·hwXor32Asm(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVOU 0(SI), X0
+	MOVOU 16(SI), X1
+	MOVOU 0(DX), X2
+	MOVOU 16(DX), X3
+	PXOR X2, X0
+	PXOR X3, X1
+	MOVOU X0, 0(DI)
+	MOVOU X1, 16(DI)
+	PXOR X0, X0
+	PXOR X1, X1
+	PXOR X2, X2
+	PXOR X3, X3
+	XORQ DX, DX
+	XORQ SI, SI
+	XORQ DI, DI
+	RET
+
+// func hwCtEqBlocks32Asm(a, b *byte, blocks int) uint64
+TEXT ·hwCtEqBlocks32Asm(SB), NOSPLIT, $0-32
+	MOVQ a+0(FP), DI
+	MOVQ b+8(FP), SI
+	MOVQ blocks+16(FP), CX
+	PXOR X0, X0
+
+ctEq32SSE2Loop:
+	MOVOU 0(DI), X1
+	MOVOU 16(DI), X2
+	MOVOU 0(SI), X3
+	MOVOU 16(SI), X4
+	PXOR X3, X1
+	PXOR X4, X2
+	POR X1, X0
+	POR X2, X0
+	ADDQ $32, DI
+	ADDQ $32, SI
+	DECQ CX
+	JNZ ctEq32SSE2Loop
+
+	MOVQ X0, AX
+	PSRLDQ $8, X0
+	MOVQ X0, DX
+	ORQ DX, AX
+	MOVQ AX, DX
+	NEGQ DX
+	ORQ DX, AX
+	SHRQ $63, AX
+	XORQ $1, AX
+	MOVQ AX, ret+24(FP)
+
+	PXOR X0, X0
+	PXOR X1, X1
+	PXOR X2, X2
+	PXOR X3, X3
+	PXOR X4, X4
+	XORQ AX, AX
+	XORQ CX, CX
+	XORQ DX, DX
+	XORQ SI, SI
+	XORQ DI, DI
+	RET
+
 // func clobberScratchGPRs()
 TEXT ·clobberScratchGPRs(SB), NOSPLIT, $0-0
 	PXOR X0, X0

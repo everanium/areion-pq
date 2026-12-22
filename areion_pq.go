@@ -247,7 +247,7 @@ func extractWitnessEM2_256SoftwareBody(c *[32]byte, w *[576]byte, m, k1, k2 *[32
 func ExtractWitnessEM2_256(c *[32]byte, w *[576]byte, m, k1, k2 *[32]byte) {
 	if hasHardwareExtractWitness256() {
 		var uP1, k12 [32]byte
-		xor32(&k12, k1, k2)
+		hwXor32Asm(&k12, k1, k2)
 		dispatchExtractWitness256(&uP1, (*[288]byte)(w[0:288]), m, k1, &zeroBlock32, &roundConstantsP1)
 		dispatchExtractWitness256(c, (*[288]byte)(w[288:576]), &uP1, k2, &k12, &roundConstantsP2)
 		clear(uP1[:])
@@ -291,10 +291,10 @@ func verifyWitnessEM2_256SoftwareBody(m, c, k1, k2 *[32]byte, w *[576]byte) bool
 	copy(uP1[16:32], aNext[:])
 	xor32(&k12, k1, k2)
 
-	ok1 := verifyWitness256SoftwareBody(m, &uP1, k1, &zeroBlock32, (*[288]byte)(w[0:288]), &roundConstantsP1)
-	ok2 := verifyWitness256SoftwareBody(&uP1, c, k2, &k12, (*[288]byte)(w[288:576]), &roundConstantsP2)
+	d1 := verifyWitness256SoftwareDiff(m, &uP1, k1, &zeroBlock32, (*[288]byte)(w[0:288]), &roundConstantsP1)
+	d2 := verifyWitness256SoftwareDiff(&uP1, c, k2, &k12, (*[288]byte)(w[288:576]), &roundConstantsP2)
 
-	return ok1 && ok2
+	return subtle.ConstantTimeByteEq(d1|d2, 0) == 1
 }
 
 // VerifyWitnessEM2_256 algebraically verifies all 640 S-box degree-2 GF(2^8) equations
@@ -303,12 +303,14 @@ func VerifyWitnessEM2_256(m, c, k1, k2 *[32]byte, w *[576]byte) bool {
 	if hasHardwareExtractWitness256() {
 		var uP1, k12, cExp [32]byte
 		var wP1Exp, wP2Exp [288]byte
-		xor32(&k12, k1, k2)
+		hwXor32Asm(&k12, k1, k2)
 		dispatchExtractWitness256(&uP1, &wP1Exp, m, k1, &zeroBlock32, &roundConstantsP1)
 		dispatchExtractWitness256(&cExp, &wP2Exp, &uP1, k2, &k12, &roundConstantsP2)
-		diff := ctDiff288((*[288]byte)(w[0:288]), &wP1Exp) |
-			ctDiff288((*[288]byte)(w[288:576]), &wP2Exp) |
-			ctDiff32(c, &cExp)
+		eq := hwCtEqBlocks32Asm(&c[0], &cExp[0], 1) &
+			hwCtEqBlocks32Asm(&w[0], &wP1Exp[0], 9) &
+			hwCtEqBlocks32Asm(&w[288], &wP2Exp[0], 9)
+		ok := eq == 1
+		eq = 0
 		clear(uP1[:])
 		clear(k12[:])
 		clear(cExp[:])
@@ -320,7 +322,7 @@ func VerifyWitnessEM2_256(m, c, k1, k2 *[32]byte, w *[576]byte) bool {
 		runtime.KeepAlive(&wP1Exp)
 		runtime.KeepAlive(&wP2Exp)
 		clobberScratchGPRs()
-		return diff == 0
+		return ok
 	}
 	preGrowSoftwareStack()
 	ok := verifyWitnessEM2_256SoftwareBody(m, c, k1, k2, w)
@@ -477,40 +479,85 @@ func KDFExpand(secret, context, dst []byte) {
 	clobberScratchGPRs()
 }
 
-func tem2SIVComputeTag(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) [32]byte {
-	var acc [64]byte
-	copy(acc[0:32], nonce[:])
-	binary.LittleEndian.PutUint64(acc[32:40], uint64(len(ad)))
-	binary.LittleEndian.PutUint64(acc[40:48], uint64(len(plaintext)))
-	binary.LittleEndian.PutUint64(acc[48:56], 0x54454D3253495630) // "TEM2SIV0"
-	acc = areion.SoEM512(key, &acc)
+func gf512Mul2(w *[8]uint64) {
+	top := w[7] >> 63
+	w[7] = (w[7] << 1) | (w[6] >> 63)
+	w[6] = (w[6] << 1) | (w[5] >> 63)
+	w[5] = (w[5] << 1) | (w[4] >> 63)
+	w[4] = (w[4] << 1) | (w[3] >> 63)
+	w[3] = (w[3] << 1) | (w[2] >> 63)
+	w[2] = (w[2] << 1) | (w[1] >> 63)
+	w[1] = (w[1] << 1) | (w[0] >> 63)
+	w[0] = (w[0] << 1) ^ ((uint64(0) - top) & 0x125)
+}
 
+func gf512EnsureNonzero(w *[8]uint64) {
+	z := w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]
+	isZero := ((z | (uint64(0) - z)) >> 63) ^ 1
+	w[0] |= isZero
+}
+
+func tem2SIVComputeTag(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) [32]byte {
 	var keys4 [4][128]byte
 	for lane := 0; lane < 4; lane++ {
 		keys4[lane] = *key
 	}
-	var in4, mac4 [4][64]byte
-	var inBlk, macBlk [64]byte
 
-	absorb := func(data []byte, dom uint64) {
-		idx := uint64(0)
+	var init4 [4][64]byte
+	copy(init4[0][0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init4[0][32:40], uint64(len(ad)))
+	binary.LittleEndian.PutUint64(init4[0][40:48], uint64(len(plaintext)))
+	binary.LittleEndian.PutUint64(init4[0][48:56], 0x54454D3253495630) // "TEM2SIV0"
+
+	copy(init4[1][0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init4[1][48:56], 0x54454D3253495641) // "TEM2SIVA"
+	binary.LittleEndian.PutUint64(init4[1][56:64], 0x4144000000000001)
+
+	copy(init4[2][0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init4[2][48:56], 0x54454D3253495650) // "TEM2SIVP"
+	binary.LittleEndian.PutUint64(init4[2][56:64], 0x5054000000000002)
+
+	copy(init4[3][0:32], nonce[:])
+	binary.LittleEndian.PutUint64(init4[3][32:40], uint64(len(ad)))
+	binary.LittleEndian.PutUint64(init4[3][40:48], uint64(len(plaintext)))
+	binary.LittleEndian.PutUint64(init4[3][48:56], 0x54454D3253495646) // "TEM2SIVF"
+	binary.LittleEndian.PutUint64(init4[3][56:64], 0x46494E0000000003)
+
+	initOut4 := areion.SoEM512x4(&keys4, &init4)
+
+	var acc, deltaAD, deltaPT, finMask [8]uint64
+	for k := 0; k < 8; k++ {
+		acc[k] = binary.LittleEndian.Uint64(initOut4[0][8*k : 8*(k+1)])
+		deltaAD[k] = binary.LittleEndian.Uint64(initOut4[1][8*k : 8*(k+1)])
+		deltaPT[k] = binary.LittleEndian.Uint64(initOut4[2][8*k : 8*(k+1)])
+		finMask[k] = binary.LittleEndian.Uint64(initOut4[3][8*k : 8*(k+1)])
+	}
+	gf512EnsureNonzero(&deltaAD)
+	gf512EnsureNonzero(&deltaPT)
+
+	var in4, mac4 [4][64]byte
+	var inBlk, macBlk, accBytes [64]byte
+
+	absorb := func(data []byte, delta *[8]uint64) {
+		if len(data) == 0 {
+			return
+		}
 		off := 0
 		for off+256 <= len(data) {
 			for lane := 0; lane < 4; lane++ {
-				copy(in4[lane][:], data[off+64*lane:off+64*(lane+1)])
-				w0 := binary.LittleEndian.Uint64(in4[lane][0:8]) ^ (idx + uint64(lane))
-				w1 := binary.LittleEndian.Uint64(in4[lane][8:16]) ^ dom
-				binary.LittleEndian.PutUint64(in4[lane][0:8], w0)
-				binary.LittleEndian.PutUint64(in4[lane][8:16], w1)
+				gf512Mul2(delta)
+				for k := 0; k < 8; k++ {
+					w := binary.LittleEndian.Uint64(data[off+64*lane+8*k:off+64*lane+8*(k+1)]) ^ delta[k]
+					binary.LittleEndian.PutUint64(in4[lane][8*k:8*(k+1)], w)
+				}
 			}
 			mac4 = areion.SoEM512x4(&keys4, &in4)
 			for lane := 0; lane < 4; lane++ {
-				for j := 0; j < 64; j += 8 {
-					v := binary.LittleEndian.Uint64(acc[j:j+8]) ^ binary.LittleEndian.Uint64(mac4[lane][j:j+8])
-					binary.LittleEndian.PutUint64(acc[j:j+8], v)
+				gf512Mul2(&acc)
+				for k := 0; k < 8; k++ {
+					acc[k] ^= binary.LittleEndian.Uint64(mac4[lane][8*k : 8*(k+1)])
 				}
 			}
-			idx += 4
 			off += 256
 		}
 		for off < len(data) {
@@ -520,31 +567,52 @@ func tem2SIVComputeTag(key *[128]byte, nonce *[32]byte, ad, plaintext []byte) [3
 				rem = 64
 			}
 			copy(inBlk[:rem], data[off:off+rem])
-			w0 := binary.LittleEndian.Uint64(inBlk[0:8]) ^ idx
-			w1 := binary.LittleEndian.Uint64(inBlk[8:16]) ^ dom
-			binary.LittleEndian.PutUint64(inBlk[0:8], w0)
-			binary.LittleEndian.PutUint64(inBlk[8:16], w1)
-			macBlk = areion.SoEM512(key, &inBlk)
-			for j := 0; j < 64; j += 8 {
-				v := binary.LittleEndian.Uint64(acc[j:j+8]) ^ binary.LittleEndian.Uint64(macBlk[j:j+8])
-				binary.LittleEndian.PutUint64(acc[j:j+8], v)
+			gf512Mul2(delta)
+			if rem < 64 {
+				inBlk[rem] = 0x80
+				gf512Mul2(delta)
 			}
-			idx++
+			for k := 0; k < 8; k++ {
+				w := binary.LittleEndian.Uint64(inBlk[8*k:8*(k+1)]) ^ delta[k]
+				binary.LittleEndian.PutUint64(inBlk[8*k:8*(k+1)], w)
+			}
+			macBlk = areion.SoEM512(key, &inBlk)
+			gf512Mul2(&acc)
+			for k := 0; k < 8; k++ {
+				acc[k] ^= binary.LittleEndian.Uint64(macBlk[8*k : 8*(k+1)])
+			}
 			off += rem
 		}
 	}
 
-	absorb(ad, 0x4144000000000001)
-	absorb(plaintext, 0x5054000000000002)
-	tag := areion.DM512(&acc)
+	absorb(ad, &deltaAD)
+	absorb(plaintext, &deltaPT)
 
+	for k := 0; k < 8; k++ {
+		acc[k] ^= finMask[k]
+		binary.LittleEndian.PutUint64(accBytes[8*k:8*(k+1)], acc[k])
+	}
+	tag := areion.DM512(&accBytes)
+
+	clear(init4[:])
+	clear(initOut4[:])
 	clear(acc[:])
+	clear(deltaAD[:])
+	clear(deltaPT[:])
+	clear(finMask[:])
+	clear(accBytes[:])
 	clear(keys4[:])
 	clear(in4[:])
 	clear(mac4[:])
 	clear(inBlk[:])
 	clear(macBlk[:])
+	runtime.KeepAlive(&init4)
+	runtime.KeepAlive(&initOut4)
 	runtime.KeepAlive(&acc)
+	runtime.KeepAlive(&deltaAD)
+	runtime.KeepAlive(&deltaPT)
+	runtime.KeepAlive(&finMask)
+	runtime.KeepAlive(&accBytes)
 	runtime.KeepAlive(&keys4)
 	runtime.KeepAlive(&in4)
 	runtime.KeepAlive(&mac4)
@@ -1354,9 +1422,24 @@ func slhWOTSChainSingle(p *slhParams, x *[32]byte, start, steps int, pkSeed *[16
 	return cur
 }
 
-func slhWOTSPKGen(p *slhParams, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte) [32]byte {
-	var tmp256 [67][32]byte
-	var tmp128 [35][16]byte
+//go:noinline
+func allocWorkspace[T any]() *T {
+	return new(T)
+}
+
+type slhWorkspace struct {
+	nodes      [512][32]byte
+	wotsTmp256 [67][32]byte
+	wotsTmp128 [35][16]byte
+	roots256   [35][32]byte
+	roots128   [35][16]byte
+}
+
+func slhWOTSPKGen(p *slhParams, ws *slhWorkspace, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte) [32]byte {
+	tmp256 := &ws.wotsTmp256
+	tmp128 := &ws.wotsTmp128
+	clear(tmp256[:])
+	clear(tmp128[:])
 	skADRS := *adrs
 	slhSetTypeAndClear(&skADRS, slhAdrsWOTSPRF)
 	slhSetKeyPairAddress(&skADRS, slhGetKeyPairAddress(adrs))
@@ -1501,15 +1584,15 @@ func slhTreeHash(p *slhParams, left, right *[32]byte, pkSeed *[16]byte, kPub *[6
 	return slhH256Core(kPub, adrs, left, right)
 }
 
-func slhXMSSNode(p *slhParams, idx, z uint32, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte) [32]byte {
+func slhXMSSNode(p *slhParams, ws *slhWorkspace, idx, z uint32, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte) [32]byte {
 	numLeaves := uint32(1) << z
 	baseLeaf := idx * numLeaves
-	var nodes [512][32]byte
+	nodes := &ws.nodes
 	for l := uint32(0); l < numLeaves; l++ {
 		leafADRS := *adrs
 		slhSetTypeAndClear(&leafADRS, slhAdrsWOTSHash)
 		slhSetKeyPairAddress(&leafADRS, baseLeaf+l)
-		nodes[l] = slhWOTSPKGen(p, pkSeed, kPub, kSK, &leafADRS)
+		nodes[l] = slhWOTSPKGen(p, ws, pkSeed, kPub, kSK, &leafADRS)
 	}
 	treeADRS := *adrs
 	slhSetTypeAndClear(&treeADRS, slhAdrsTree)
@@ -1525,14 +1608,14 @@ func slhXMSSNode(p *slhParams, idx, z uint32, pkSeed *[16]byte, kPub, kSK *[64]b
 	return nodes[0]
 }
 
-func slhXMSSSign(p *slhParams, m *[32]byte, idx uint32, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte, sigOut []byte) [32]byte {
+func slhXMSSSign(p *slhParams, ws *slhWorkspace, m *[32]byte, idx uint32, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte, sigOut []byte) [32]byte {
 	numLeaves := uint32(1) << uint32(p.hp)
-	var nodes [512][32]byte
+	nodes := &ws.nodes
 	for l := uint32(0); l < numLeaves; l++ {
 		leafADRS := *adrs
 		slhSetTypeAndClear(&leafADRS, slhAdrsWOTSHash)
 		slhSetKeyPairAddress(&leafADRS, l)
-		nodes[l] = slhWOTSPKGen(p, pkSeed, kPub, kSK, &leafADRS)
+		nodes[l] = slhWOTSPKGen(p, ws, pkSeed, kPub, kSK, &leafADRS)
 	}
 
 	wotsADRS := *adrs
@@ -1581,19 +1664,22 @@ func slhXMSSPKFromSig(p *slhParams, idx uint32, sig []byte, m *[32]byte, pkSeed 
 	return node
 }
 
-func slhFORSSign(p *slhParams, md []byte, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte, sigOut []byte) [32]byte {
+func slhFORSSign(p *slhParams, ws *slhWorkspace, md []byte, pkSeed *[16]byte, kPub, kSK *[64]byte, adrs *[32]byte, sigOut []byte) [32]byte {
 	var indices [35]uint32
 	slhBase2b(md, p.a, indices[:p.k])
 
-	var roots256 [35][32]byte
-	var roots128 [35][16]byte
+	roots256 := &ws.roots256
+	roots128 := &ws.roots128
+	clear(roots256[:])
+	clear(roots128[:])
 	numLeaves := uint32(1) << uint32(p.a)
-	var nodesBuf [512][32]byte
 	var nodes [][32]byte
+	heapNodes := false
 	if numLeaves <= 512 {
-		nodes = nodesBuf[:numLeaves]
+		nodes = ws.nodes[:numLeaves]
 	} else {
 		nodes = make([][32]byte, numLeaves)
+		heapNodes = true
 	}
 
 	var sk [32]byte
@@ -1664,6 +1750,10 @@ func slhFORSSign(p *slhParams, md []byte, pkSeed *[16]byte, kPub, kSK *[64]byte,
 	runtime.KeepAlive(&sk)
 	runtime.KeepAlive(&sk16)
 	runtime.KeepAlive(&m16)
+	if heapNodes {
+		clear(nodes)
+		runtime.KeepAlive(nodes)
+	}
 
 	forspkADRS := *adrs
 	slhSetTypeAndClear(&forspkADRS, slhAdrsFORSRoots)
@@ -1764,6 +1854,7 @@ func slhSplitDigest(p *slhParams, digest []byte) (md []byte, idxTree uint64, idx
 
 //go:noinline
 func slhKeygenCoreBody(p *slhParams, seed, pk, sk []byte) {
+	ws := allocWorkspace[slhWorkspace]()
 	skSeed := seed[0:p.n]
 	skPRF := seed[p.n : 2*p.n]
 	pkSeed := seed[2*p.n : 3*p.n]
@@ -1783,7 +1874,7 @@ func slhKeygenCoreBody(p *slhParams, seed, pk, sk []byte) {
 
 	var adrs [32]byte
 	slhSetLayerAddress(&adrs, uint32(p.d-1))
-	root := slhXMSSNode(p, 0, uint32(p.hp), &pkSeed16, &kPub, &kSK, &adrs)
+	root := slhXMSSNode(p, ws, 0, uint32(p.hp), &pkSeed16, &kPub, &kSK, &adrs)
 
 	copy(pk[0:p.n], pkSeed)
 	copy(pk[p.n:2*p.n], root[0:p.n])
@@ -1793,9 +1884,11 @@ func slhKeygenCoreBody(p *slhParams, seed, pk, sk []byte) {
 	copy(sk[2*p.n:3*p.n], pkSeed)
 	copy(sk[3*p.n:4*p.n], root[0:p.n])
 
+	*ws = slhWorkspace{}
 	clear(skSeed16[:])
 	clear(skSeed32[:])
 	clear(kSK[:])
+	runtime.KeepAlive(ws)
 	runtime.KeepAlive(&skSeed16)
 	runtime.KeepAlive(&skSeed32)
 	runtime.KeepAlive(&kSK)
@@ -1810,6 +1903,7 @@ func slhKeygenCore(p *slhParams, seed, pk, sk []byte) {
 
 //go:noinline
 func slhSignCoreBody(p *slhParams, sk, msg, optRand, sigOut []byte) {
+	ws := allocWorkspace[slhWorkspace]()
 	skSeed := sk[0:p.n]
 	skPRF := sk[p.n : 2*p.n]
 	pkSeed := sk[2*p.n : 3*p.n]
@@ -1848,26 +1942,32 @@ func slhSignCoreBody(p *slhParams, sk, msg, optRand, sigOut []byte) {
 	slhSetKeyPairAddress(&adrs, idxLeaf)
 
 	forsBytes := p.k * (p.a + 1) * p.n
-	root := slhFORSSign(p, md, &pkSeed16, &kPub, &kSK, &adrs, sigOut[p.n:p.n+forsBytes])
+	root := slhFORSSign(p, ws, md, &pkSeed16, &kPub, &kSK, &adrs, sigOut[p.n:p.n+forsBytes])
 
 	xmssBytes := (p.wotsL + p.hp) * p.n
 	htOff := p.n + forsBytes
 	for layer := 0; layer < p.d; layer++ {
 		slhSetLayerAddress(&adrs, uint32(layer))
 		slhSetTreeAddress(&adrs, idxTree)
-		root = slhXMSSSign(p, &root, idxLeaf, &pkSeed16, &kPub, &kSK, &adrs, sigOut[htOff+layer*xmssBytes:htOff+(layer+1)*xmssBytes])
+		root = slhXMSSSign(p, ws, &root, idxLeaf, &pkSeed16, &kPub, &kSK, &adrs, sigOut[htOff+layer*xmssBytes:htOff+(layer+1)*xmssBytes])
 		idxLeaf = uint32(idxTree & ((uint64(1) << p.hp) - 1))
 		idxTree >>= p.hp
 	}
 
+	*ws = slhWorkspace{}
 	clear(skSeed16[:])
 	clear(skSeed32[:])
 	clear(kSK[:])
 	clear(optLocal[:])
+	clear(digest[:])
+	clear(root[:])
+	runtime.KeepAlive(ws)
 	runtime.KeepAlive(&skSeed16)
 	runtime.KeepAlive(&skSeed32)
 	runtime.KeepAlive(&kSK)
 	runtime.KeepAlive(&optLocal)
+	runtime.KeepAlive(&digest)
+	runtime.KeepAlive(&root)
 }
 
 func slhSignCore(p *slhParams, sk, msg, optRand, sigOut []byte) {
@@ -2200,6 +2300,7 @@ func faestKeygen256Core(seed *[64]byte, isEM2 bool) (pk [64]byte, sk [96]byte) {
 
 func faestExpandNode(lambda int, salt *[32]byte, t, lvl, idx int, s []byte, c0, c1 []byte) {
 	var bNode [64]byte
+	var h0, h1 [32]byte
 	if lambda == 16 {
 		copy(bNode[0:16], s[0:16])
 		copy(bNode[16:32], s[0:16])
@@ -2216,16 +2317,22 @@ func faestExpandNode(lambda int, salt *[32]byte, t, lvl, idx int, s []byte, c0, 
 	binary.LittleEndian.PutUint64(bNode[56:64], 0x47474D4E4F444501)
 
 	if lambda == 16 {
-		h32 := areion.DM512(&bNode)
-		copy(c0[0:16], h32[0:16])
-		copy(c1[0:16], h32[16:32])
+		h0 = areion.DM512(&bNode)
+		copy(c0[0:16], h0[0:16])
+		copy(c1[0:16], h0[16:32])
 	} else {
-		h0 := areion.DM512(&bNode)
+		h0 = areion.DM512(&bNode)
 		bNode[56] ^= 0x01
-		h1 := areion.DM512(&bNode)
+		h1 = areion.DM512(&bNode)
 		copy(c0[0:32], h0[:])
 		copy(c1[0:32], h1[:])
 	}
+	clear(bNode[:])
+	clear(h0[:])
+	clear(h1[:])
+	runtime.KeepAlive(&bNode)
+	runtime.KeepAlive(&h0)
+	runtime.KeepAlive(&h1)
 }
 
 func faestExpandLeaf(lambda, lExt int, salt *[32]byte, t, j int, sLeaf []byte, rowOut, comOut []byte) {
@@ -2264,6 +2371,12 @@ func faestExpandLeaf(lambda, lExt int, salt *[32]byte, t, j int, sLeaf []byte, r
 			}
 		}
 		copy(rowOut[0:lExt], buf[0:lExt])
+		clear(keys4[:])
+		clear(in4[:])
+		clear(out4[:])
+		runtime.KeepAlive(&keys4)
+		runtime.KeepAlive(&in4)
+		runtime.KeepAlive(&out4)
 	} else {
 		var in32, out32 [32]byte
 		for blk := lExt / 32; blk < numBlks; blk++ {
@@ -2274,10 +2387,18 @@ func faestExpandLeaf(lambda, lExt int, salt *[32]byte, t, j int, sLeaf []byte, r
 			out32 = areion.SoEM256(&kLeaf, &in32)
 			copy(buf[32*blk:32*(blk+1)], out32[:])
 		}
+		clear(in32[:])
+		clear(out32[:])
+		runtime.KeepAlive(&in32)
+		runtime.KeepAlive(&out32)
 	}
 	if comOut != nil {
 		copy(comOut[0:lambda], buf[lExt:lExt+lambda])
 	}
+	clear(kLeaf[:])
+	clear(buf[:])
+	runtime.KeepAlive(&kLeaf)
+	runtime.KeepAlive(&buf)
 }
 
 type qsByteWire struct {
@@ -2325,57 +2446,72 @@ func qsInvShiftRowsBlock(out, in *[16]qsByteWire) {
 	}
 }
 
-func qsMixColumnsBlock(out, in *[16]qsByteWire) {
-	var t01, t23, t, s12, s30, xt01, xt12, xt23, xt30, u0, u1, u2, u3 qsByteWire
+func qsMixColumnsBlock(out, in *[16]qsByteWire, scratch *[12]qsByteWire) {
+	t01 := &scratch[0]
+	t23 := &scratch[1]
+	t := &scratch[2]
+	s12 := &scratch[3]
+	s30 := &scratch[4]
+	xt01 := &scratch[5]
+	xt12 := &scratch[6]
+	xt23 := &scratch[7]
+	xt30 := &scratch[8]
+	u0 := &scratch[9]
+	u1 := &scratch[10]
+	u2 := &scratch[11]
 	for col := 0; col < 4; col++ {
 		s0 := &in[4*col+0]
 		s1 := &in[4*col+1]
 		s2 := &in[4*col+2]
 		s3 := &in[4*col+3]
-		qsXorByteWire(&t01, s0, s1)
-		qsXorByteWire(&t23, s2, s3)
-		qsXorByteWire(&t, &t01, &t23)
+		qsXorByteWire(t01, s0, s1)
+		qsXorByteWire(t23, s2, s3)
+		qsXorByteWire(t, t01, t23)
 
-		qsXorByteWire(&s12, s1, s2)
-		qsXorByteWire(&s30, s3, s0)
+		qsXorByteWire(s12, s1, s2)
+		qsXorByteWire(s30, s3, s0)
 
-		qsXtimeByteWire(&xt01, &t01)
-		qsXtimeByteWire(&xt12, &s12)
-		qsXtimeByteWire(&xt23, &t23)
-		qsXtimeByteWire(&xt30, &s30)
+		qsXtimeByteWire(xt01, t01)
+		qsXtimeByteWire(xt12, s12)
+		qsXtimeByteWire(xt23, t23)
+		qsXtimeByteWire(xt30, s30)
 
-		qsXorByteWire(&u0, s0, &t)
-		qsXorByteWire(&u1, s1, &t)
-		qsXorByteWire(&u2, s2, &t)
-		qsXorByteWire(&u3, s3, &t)
+		qsXorByteWire(u0, s0, t)
+		qsXorByteWire(u1, s1, t)
+		qsXorByteWire(u2, s2, t)
 
-		qsXorByteWire(&out[4*col+0], &u0, &xt01)
-		qsXorByteWire(&out[4*col+1], &u1, &xt12)
-		qsXorByteWire(&out[4*col+2], &u2, &xt23)
-		qsXorByteWire(&out[4*col+3], &u3, &xt30)
+		qsXorByteWire(&out[4*col+0], u0, xt01)
+		qsXorByteWire(&out[4*col+1], u1, xt12)
+		qsXorByteWire(&out[4*col+2], u2, xt23)
+		qsXorByteWire(u0, s3, t)
+		qsXorByteWire(&out[4*col+3], u0, xt30)
 	}
 }
 
-func qsInvMixColumnsBlock(out, in *[16]qsByteWire) {
-	var pre [16]qsByteWire
-	var s02, s13, u1, u, v1, v qsByteWire
+func qsInvMixColumnsBlock(out, in, pre *[16]qsByteWire, scratch *[12]qsByteWire) {
+	s02 := &scratch[0]
+	s13 := &scratch[1]
+	u1 := &scratch[2]
+	u := &scratch[3]
+	v1 := &scratch[4]
+	v := &scratch[5]
 	for col := 0; col < 4; col++ {
 		s0 := &in[4*col+0]
 		s1 := &in[4*col+1]
 		s2 := &in[4*col+2]
 		s3 := &in[4*col+3]
-		qsXorByteWire(&s02, s0, s2)
-		qsXorByteWire(&s13, s1, s3)
-		qsXtimeByteWire(&u1, &s02)
-		qsXtimeByteWire(&u, &u1)
-		qsXtimeByteWire(&v1, &s13)
-		qsXtimeByteWire(&v, &v1)
-		qsXorByteWire(&pre[4*col+0], s0, &u)
-		qsXorByteWire(&pre[4*col+1], s1, &v)
-		qsXorByteWire(&pre[4*col+2], s2, &u)
-		qsXorByteWire(&pre[4*col+3], s3, &v)
+		qsXorByteWire(s02, s0, s2)
+		qsXorByteWire(s13, s1, s3)
+		qsXtimeByteWire(u1, s02)
+		qsXtimeByteWire(u, u1)
+		qsXtimeByteWire(v1, s13)
+		qsXtimeByteWire(v, v1)
+		qsXorByteWire(&pre[4*col+0], s0, u)
+		qsXorByteWire(&pre[4*col+1], s1, v)
+		qsXorByteWire(&pre[4*col+2], s2, u)
+		qsXorByteWire(&pre[4*col+3], s3, v)
 	}
-	qsMixColumnsBlock(out, &pre)
+	qsMixColumnsBlock(out, pre, scratch)
 }
 
 func qsSqGF256Wire(u, x *qsByteWire) {
@@ -2525,15 +2661,19 @@ func qsMul8(d *[15][16]byte, a, b *[8][16]byte) {
 	d[14] = dHi[6]
 }
 
-func qsEvalBilinearConstraint(a, b, c *qsByteWire, isVerifier bool, delta, chi, a1Acc, a0OrBVAcc *[16]byte) {
+func qsEvalBilinearConstraint(
+	a, b, c *qsByteWire,
+	isVerifier bool,
+	delta, chi, a1Acc, a0OrBVAcc *[16]byte,
+	d0, d1 *[15][16]byte,
+	p0, p1 *[8][16]byte,
+) {
 	// Compute degree-14 unreduced tag products:
 	// On Prover: dA0[k] = XOR_{i+j=k} GF128Mul(Q(a[i]), Q(b[j])),
 	//            dA1[k] = XOR_{i+j=k} (val(a[i])*Q(b[j]) ^ val(b[j])*Q(a[i])).
 	// On Verifier: dBV[k] = XOR_{i+j=k} GF128Mul(V(a[i]), V(b[j])).
-	var d0, d1 [15][16]byte
-	var p0, p1 [8][16]byte
-	qsMul8(&d0, &a.tag, &b.tag)
-	qsReduceGF256Tags(&p0, &d0)
+	qsMul8(d0, &a.tag, &b.tag)
+	qsReduceGF256Tags(p0, d0)
 	if !isVerifier {
 		var d1Lo, d1Hi [15]uint64
 		var bMask, bLo, bHi [8]uint64
@@ -2556,7 +2696,7 @@ func qsEvalBilinearConstraint(a, b, c *qsByteWire, isVerifier bool, delta, chi, 
 			binary.LittleEndian.PutUint64(d1[k][0:8], d1Lo[k])
 			binary.LittleEndian.PutUint64(d1[k][8:16], d1Hi[k])
 		}
-		qsReduceGF256Tags(&p1, &d1)
+		qsReduceGF256Tags(p1, d1)
 		for m := 0; m < 8; m++ {
 			xor16(&p1[m], &p1[m], &c.tag[m])
 			dispatchGF128MulNoWipe(a1Acc, a1Acc, chi)
@@ -2576,41 +2716,51 @@ func qsEvalBilinearConstraint(a, b, c *qsByteWire, isVerifier bool, delta, chi, 
 	}
 }
 
-func qsEvalSBoxGate(x, s *qsByteWire, isVerifier bool, delta, chi, a1Acc, a0OrBVAcc *[16]byte) {
-	var u, y, w qsByteWire
-	qsSqGF256Wire(&u, x)
-	qsAffineInvWire(&y, s, isVerifier, delta)
-	qsSqGF256Wire(&w, &y)
-	qsEvalBilinearConstraint(&u, &y, x, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
-	qsEvalBilinearConstraint(&w, x, &y, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
+func qsEvalSBoxGate(qws *qsLaneWorkspace, x, s *qsByteWire, isVerifier bool, delta, chi, a1Acc, a0OrBVAcc *[16]byte) {
+	u := &qws.gateU
+	y := &qws.gateY
+	w := &qws.gateW
+	qsSqGF256Wire(u, x)
+	qsAffineInvWire(y, s, isVerifier, delta)
+	qsSqGF256Wire(w, y)
+	qsEvalBilinearConstraint(u, y, x, isVerifier, delta, chi, a1Acc, a0OrBVAcc, &qws.d0, &qws.d1, &qws.p0, &qws.p1)
+	qsEvalBilinearConstraint(w, x, y, isVerifier, delta, chi, a1Acc, a0OrBVAcc, &qws.d0, &qws.d1, &qws.p0, &qws.p1)
 }
 
 func qsEvalBilinearConstraint256(
+	qws *qs256Workspace,
 	a0, a1, b0, b1, c0, c1 *qsByteWire,
 	isVerifier bool,
 	delta, chi, a1Acc, a0OrBVAcc *[32]byte,
 ) {
-	var dLo, dHi, dMid [15][16]byte
-	var pLo, pHi, pMid [8][16]byte
-	var aSum, bSum [8][16]byte
-	qsMul8(&dLo, &a0.tag, &b0.tag)
-	qsReduceGF256Tags(&pLo, &dLo)
-	qsMul8(&dHi, &a1.tag, &b1.tag)
-	qsReduceGF256Tags(&pHi, &dHi)
+	dLo := &qws.dLo
+	dHi := &qws.dHi
+	dMid := &qws.dMid
+	pLo := &qws.pLo
+	pHi := &qws.pHi
+	pMid := &qws.pMid
+	aSum := &qws.aSum
+	bSum := &qws.bSum
+	qsMul8(dLo, &a0.tag, &b0.tag)
+	qsReduceGF256Tags(pLo, dLo)
+	qsMul8(dHi, &a1.tag, &b1.tag)
+	qsReduceGF256Tags(pHi, dHi)
 	for i := 0; i < 8; i++ {
 		xor16(&aSum[i], &a0.tag[i], &a1.tag[i])
 		xor16(&bSum[i], &b0.tag[i], &b1.tag[i])
 	}
-	qsMul8(&dMid, &aSum, &bSum)
-	qsReduceGF256Tags(&pMid, &dMid)
+	qsMul8(dMid, aSum, bSum)
+	qsReduceGF256Tags(pMid, dMid)
 
 	alpha := [16]byte{0x87}
 	var pHiAlpha [16]byte
 	var p0_256 [32]byte
 
 	if !isVerifier {
-		var d1Lo, d1Hi [15][16]byte
-		var p1Lo, p1Hi [8][16]byte
+		d1Lo := &qws.d1Lo
+		d1Hi := &qws.d1Hi
+		p1Lo := &qws.p1Lo
+		p1Hi := &qws.p1Hi
 		var d1Lo0, d1Lo1, d1Hi0, d1Hi1 [15]uint64
 		var bMask, b0Lo, b0Hi, b1Lo, b1Hi [8]uint64
 		for j := 0; j < 8; j++ {
@@ -2640,8 +2790,8 @@ func qsEvalBilinearConstraint256(
 			binary.LittleEndian.PutUint64(d1Hi[k][0:8], d1Hi0[k])
 			binary.LittleEndian.PutUint64(d1Hi[k][8:16], d1Hi1[k])
 		}
-		qsReduceGF256Tags(&p1Lo, &d1Lo)
-		qsReduceGF256Tags(&p1Hi, &d1Hi)
+		qsReduceGF256Tags(p1Lo, d1Lo)
+		qsReduceGF256Tags(p1Hi, d1Hi)
 
 		var p1_256 [32]byte
 		for m := 0; m < 8; m++ {
@@ -2677,19 +2827,25 @@ func qsEvalBilinearConstraint256(
 }
 
 func qsEvalSBoxGate256(
+	qws *qs256Workspace,
 	x0, x1, s0, s1 *qsByteWire,
 	isVerifier bool,
 	delta, chi, a1Acc, a0OrBVAcc *[32]byte,
 ) {
-	var u0, u1, y0, y1, w0, w1 qsByteWire
-	qsSqGF256Wire(&u0, x0)
-	qsSqGF256Wire(&u1, x1)
-	qsAffineInvWire(&y0, s0, isVerifier, (*[16]byte)(delta[0:16]))
-	qsAffineInvWire(&y1, s1, isVerifier, (*[16]byte)(delta[16:32]))
-	qsSqGF256Wire(&w0, &y0)
-	qsSqGF256Wire(&w1, &y1)
-	qsEvalBilinearConstraint256(&u0, &u1, &y0, &y1, x0, x1, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
-	qsEvalBilinearConstraint256(&w0, &w1, x0, x1, &y0, &y1, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
+	u0 := &qws.gateU0
+	u1 := &qws.gateU1
+	y0 := &qws.gateY0
+	y1 := &qws.gateY1
+	w0 := &qws.gateW0
+	w1 := &qws.gateW1
+	qsSqGF256Wire(u0, x0)
+	qsSqGF256Wire(u1, x1)
+	qsAffineInvWire(y0, s0, isVerifier, (*[16]byte)(delta[0:16]))
+	qsAffineInvWire(y1, s1, isVerifier, (*[16]byte)(delta[16:32]))
+	qsSqGF256Wire(w0, y0)
+	qsSqGF256Wire(w1, y1)
+	qsEvalBilinearConstraint256(qws, u0, u1, y0, y1, x0, x1, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
+	qsEvalBilinearConstraint256(qws, w0, w1, x0, x1, y0, y1, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
 }
 
 func qsMulOrtho128Wires(out *[16]qsByteWire, tHalf *[16]byte, kWires *[16]qsByteWire) {
@@ -2731,6 +2887,18 @@ func qsWireFromWitnessByte(w *qsByteWire, byteOffset int, wFull []byte, bitTags 
 	}
 }
 
+type qsLaneWorkspace struct {
+	k1Wires, k2Wires                     [32]qsByteWire
+	x0, x1                               [16]qsByteWire
+	aNext, bNext, s1, mc, x2, t, imc, s2 [16]qsByteWire
+	preIMC                               [16]qsByteWire
+	mcScratch                            [12]qsByteWire
+	k12Hi, k12Lo                         qsByteWire
+	gateU, gateY, gateW                  qsByteWire
+	d0, d1                               [15][16]byte
+	p0, p1                               [8][16]byte
+}
+
 func faestEvalQuickSilverLane(
 	p *faestParams,
 	mPub, tPub, cPub *[32]byte,
@@ -2739,7 +2907,9 @@ func faestEvalQuickSilverLane(
 	isVerifier bool,
 	deltaLane, chi *[16]byte,
 ) (a1Acc, a0OrBVAcc [16]byte) {
-	var k1Wires, k2Wires [32]qsByteWire
+	qws := allocWorkspace[qsLaneWorkspace]()
+	k1Wires := &qws.k1Wires
+	k2Wires := &qws.k2Wires
 	if p.kBytes == 16 {
 		for i := 0; i < 16; i++ {
 			qsWireFromWitnessByte(&k1Wires[i], i, wFull, bitTags, isVerifier)
@@ -2762,7 +2932,8 @@ func faestEvalQuickSilverLane(
 	}
 
 	// Evaluate P1 rounds
-	var x0, x1 [16]qsByteWire
+	x0 := &qws.x0
+	x1 := &qws.x1
 	for i := 0; i < 16; i++ {
 		qsAddConstByte(&x0[i], &k1Wires[i], mPub[i], isVerifier, deltaLane)
 		qsAddConstByte(&x1[i], &k1Wires[16+i], mPub[16+i], isVerifier, deltaLane)
@@ -2774,13 +2945,20 @@ func faestEvalQuickSilverLane(
 	}
 
 	var a, b *[16]qsByteWire
-	var aNext, bNext, s1, mc, x2, t, imc, s2 [16]qsByteWire
+	aNext := &qws.aNext
+	bNext := &qws.bNext
+	s1 := &qws.s1
+	mc := &qws.mc
+	x2 := &qws.x2
+	t := &qws.t
+	imc := &qws.imc
+	s2 := &qws.s2
 
 	for r := 0; r < p1Rounds; r++ {
 		if r%2 == 0 {
-			a, b = &x0, &x1
+			a, b = x0, x1
 		} else {
-			a, b = &x1, &x0
+			a, b = x1, x0
 		}
 		if r < 9 {
 			base := p.kBytes + 32*r
@@ -2795,24 +2973,24 @@ func faestEvalQuickSilverLane(
 			}
 		}
 
-		qsInvShiftRowsBlock(&s1, &aNext)
+		qsInvShiftRowsBlock(s1, aNext)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate(&a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate(qws, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 		}
 
-		qsMixColumnsBlock(&mc, &aNext)
+		qsMixColumnsBlock(mc, aNext, &qws.mcScratch)
 		for j := 0; j < 16; j++ {
 			qsAddConstByte(&x2[j], &mc[j], roundConstantsP1[r][j], isVerifier, deltaLane)
 			qsXorByteWire(&t[j], &b[j], &bNext[j])
 		}
-		qsInvMixColumnsBlock(&imc, &t)
-		qsInvShiftRowsBlock(&s2, &imc)
+		qsInvMixColumnsBlock(imc, t, &qws.preIMC, &qws.mcScratch)
+		qsInvShiftRowsBlock(s2, imc)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate(&x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate(qws, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 		}
 
-		*a = aNext
-		*b = bNext
+		*a = *aNext
+		*b = *bNext
 	}
 
 	if p.isEM2 {
@@ -2822,12 +3000,13 @@ func faestEvalQuickSilverLane(
 			qsWireFromWitnessByte(&x0[i], baseP2+i, wFull, bitTags, isVerifier)
 			qsWireFromWitnessByte(&x1[i], baseP2+16+i, wFull, bitTags, isVerifier)
 		}
-		var k12Hi, k12Lo qsByteWire
+		k12Hi := &qws.k12Hi
+		k12Lo := &qws.k12Lo
 		for r := 1; r < 10; r++ {
 			if r%2 == 0 {
-				a, b = &x0, &x1
+				a, b = x0, x1
 			} else {
-				a, b = &x1, &x0
+				a, b = x1, x0
 			}
 			if r < 9 {
 				base := baseP2 + 32*r
@@ -2837,35 +3016,50 @@ func faestEvalQuickSilverLane(
 				}
 			} else {
 				for i := 0; i < 16; i++ {
-					qsXorByteWire(&k12Hi, &k1Wires[16+i], &k2Wires[16+i])
-					qsXorByteWire(&k12Lo, &k1Wires[i], &k2Wires[i])
-					qsAddConstByte(&aNext[i], &k12Hi, cPub[16+i], isVerifier, deltaLane)
-					qsAddConstByte(&bNext[i], &k12Lo, cPub[i], isVerifier, deltaLane)
+					qsXorByteWire(k12Hi, &k1Wires[16+i], &k2Wires[16+i])
+					qsXorByteWire(k12Lo, &k1Wires[i], &k2Wires[i])
+					qsAddConstByte(&aNext[i], k12Hi, cPub[16+i], isVerifier, deltaLane)
+					qsAddConstByte(&bNext[i], k12Lo, cPub[i], isVerifier, deltaLane)
 				}
 			}
 
-			qsInvShiftRowsBlock(&s1, &aNext)
+			qsInvShiftRowsBlock(s1, aNext)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate(&a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate(qws, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 			}
 
-			qsMixColumnsBlock(&mc, &aNext)
+			qsMixColumnsBlock(mc, aNext, &qws.mcScratch)
 			for j := 0; j < 16; j++ {
 				qsAddConstByte(&x2[j], &mc[j], roundConstantsP2[r][j], isVerifier, deltaLane)
 				qsXorByteWire(&t[j], &b[j], &bNext[j])
 			}
-			qsInvMixColumnsBlock(&imc, &t)
-			qsInvShiftRowsBlock(&s2, &imc)
+			qsInvMixColumnsBlock(imc, t, &qws.preIMC, &qws.mcScratch)
+			qsInvShiftRowsBlock(s2, imc)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate(&x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate(qws, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 			}
 
-			*a = aNext
-			*b = bNext
+			*a = *aNext
+			*b = *bNext
 		}
 	}
 
+	*qws = qsLaneWorkspace{}
+	runtime.KeepAlive(qws)
 	return a1Acc, a0OrBVAcc
+}
+
+type qs256Workspace struct {
+	k1Wires0, k1Wires1, k2Wires0, k2Wires1             [32]qsByteWire
+	x0_0, x1_0, x0_1, x1_1                             [16]qsByteWire
+	aNext0, bNext0, s1_0, mc0, x2_0, t0, imc0, s2_0    [16]qsByteWire
+	aNext1, bNext1, s1_1, mc1, x2_1, t1, imc1, s2_1    [16]qsByteWire
+	preIMC                                             [16]qsByteWire
+	mcScratch                                          [12]qsByteWire
+	k12Hi0, k12Lo0, k12Hi1, k12Lo1                     qsByteWire
+	gateU0, gateU1, gateY0, gateY1, gateW0, gateW1     qsByteWire
+	dLo, dHi, dMid, d1Lo, d1Hi                         [15][16]byte
+	pLo, pHi, pMid, aSum, bSum, p1Lo, p1Hi             [8][16]byte
 }
 
 func faestEvalQuickSilver256(
@@ -2876,10 +3070,14 @@ func faestEvalQuickSilver256(
 	isVerifier bool,
 	delta, chi *[32]byte,
 ) (a1Acc, a0OrBVAcc [32]byte) {
+	qws := allocWorkspace[qs256Workspace]()
 	delta0 := (*[16]byte)(delta[0:16])
 	delta1 := (*[16]byte)(delta[16:32])
 
-	var k1Wires0, k1Wires1, k2Wires0, k2Wires1 [32]qsByteWire
+	k1Wires0 := &qws.k1Wires0
+	k1Wires1 := &qws.k1Wires1
+	k2Wires0 := &qws.k2Wires0
+	k2Wires1 := &qws.k2Wires1
 	if p.kBytes == 16 {
 		for i := 0; i < 16; i++ {
 			qsWireFromWitnessByte(&k1Wires0[i], i, wFull, bitTags0, isVerifier)
@@ -2909,7 +3107,10 @@ func faestEvalQuickSilver256(
 	}
 
 	// Evaluate P1 rounds
-	var x0_0, x1_0, x0_1, x1_1 [16]qsByteWire
+	x0_0 := &qws.x0_0
+	x1_0 := &qws.x1_0
+	x0_1 := &qws.x0_1
+	x1_1 := &qws.x1_1
 	for i := 0; i < 16; i++ {
 		qsAddConstByte(&x0_0[i], &k1Wires0[i], mPub[i], isVerifier, delta0)
 		qsAddConstByte(&x1_0[i], &k1Wires0[16+i], mPub[16+i], isVerifier, delta0)
@@ -2923,16 +3124,30 @@ func faestEvalQuickSilver256(
 	}
 
 	var a0, b0, a1, b1 *[16]qsByteWire
-	var aNext0, bNext0, s1_0, mc0, x2_0, t0, imc0, s2_0 [16]qsByteWire
-	var aNext1, bNext1, s1_1, mc1, x2_1, t1, imc1, s2_1 [16]qsByteWire
+	aNext0 := &qws.aNext0
+	bNext0 := &qws.bNext0
+	s1_0 := &qws.s1_0
+	mc0 := &qws.mc0
+	x2_0 := &qws.x2_0
+	t0 := &qws.t0
+	imc0 := &qws.imc0
+	s2_0 := &qws.s2_0
+	aNext1 := &qws.aNext1
+	bNext1 := &qws.bNext1
+	s1_1 := &qws.s1_1
+	mc1 := &qws.mc1
+	x2_1 := &qws.x2_1
+	t1 := &qws.t1
+	imc1 := &qws.imc1
+	s2_1 := &qws.s2_1
 
 	for r := 0; r < p1Rounds; r++ {
 		if r%2 == 0 {
-			a0, b0 = &x0_0, &x1_0
-			a1, b1 = &x0_1, &x1_1
+			a0, b0 = x0_0, x1_0
+			a1, b1 = x0_1, x1_1
 		} else {
-			a0, b0 = &x1_0, &x0_0
-			a1, b1 = &x1_1, &x0_1
+			a0, b0 = x1_0, x0_0
+			a1, b1 = x1_1, x0_1
 		}
 		if r < 9 {
 			base := p.kBytes + 32*r
@@ -2951,32 +3166,32 @@ func faestEvalQuickSilver256(
 			}
 		}
 
-		qsInvShiftRowsBlock(&s1_0, &aNext0)
-		qsInvShiftRowsBlock(&s1_1, &aNext1)
+		qsInvShiftRowsBlock(s1_0, aNext0)
+		qsInvShiftRowsBlock(s1_1, aNext1)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate256(&a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate256(qws, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 		}
 
-		qsMixColumnsBlock(&mc0, &aNext0)
-		qsMixColumnsBlock(&mc1, &aNext1)
+		qsMixColumnsBlock(mc0, aNext0, &qws.mcScratch)
+		qsMixColumnsBlock(mc1, aNext1, &qws.mcScratch)
 		for j := 0; j < 16; j++ {
 			qsAddConstByte(&x2_0[j], &mc0[j], roundConstantsP1[r][j], isVerifier, delta0)
 			qsXorByteWire(&t0[j], &b0[j], &bNext0[j])
 			qsAddConstByte(&x2_1[j], &mc1[j], roundConstantsP1[r][j], isVerifier, delta1)
 			qsXorByteWire(&t1[j], &b1[j], &bNext1[j])
 		}
-		qsInvMixColumnsBlock(&imc0, &t0)
-		qsInvShiftRowsBlock(&s2_0, &imc0)
-		qsInvMixColumnsBlock(&imc1, &t1)
-		qsInvShiftRowsBlock(&s2_1, &imc1)
+		qsInvMixColumnsBlock(imc0, t0, &qws.preIMC, &qws.mcScratch)
+		qsInvShiftRowsBlock(s2_0, imc0)
+		qsInvMixColumnsBlock(imc1, t1, &qws.preIMC, &qws.mcScratch)
+		qsInvShiftRowsBlock(s2_1, imc1)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate256(&x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate256(qws, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 		}
 
-		*a0 = aNext0
-		*b0 = bNext0
-		*a1 = aNext1
-		*b1 = bNext1
+		*a0 = *aNext0
+		*b0 = *bNext0
+		*a1 = *aNext1
+		*b1 = *bNext1
 	}
 
 	if p.isEM2 {
@@ -2988,14 +3203,17 @@ func faestEvalQuickSilver256(
 			qsWireFromWitnessByte(&x0_1[i], baseP2+i, wFull, bitTags1, isVerifier)
 			qsWireFromWitnessByte(&x1_1[i], baseP2+16+i, wFull, bitTags1, isVerifier)
 		}
-		var k12Hi0, k12Lo0, k12Hi1, k12Lo1 qsByteWire
+		k12Hi0 := &qws.k12Hi0
+		k12Lo0 := &qws.k12Lo0
+		k12Hi1 := &qws.k12Hi1
+		k12Lo1 := &qws.k12Lo1
 		for r := 1; r < 10; r++ {
 			if r%2 == 0 {
-				a0, b0 = &x0_0, &x1_0
-				a1, b1 = &x0_1, &x1_1
+				a0, b0 = x0_0, x1_0
+				a1, b1 = x0_1, x1_1
 			} else {
-				a0, b0 = &x1_0, &x0_0
-				a1, b1 = &x1_1, &x0_1
+				a0, b0 = x1_0, x0_0
+				a1, b1 = x1_1, x0_1
 			}
 			if r < 9 {
 				base := baseP2 + 32*r
@@ -3007,47 +3225,49 @@ func faestEvalQuickSilver256(
 				}
 			} else {
 				for i := 0; i < 16; i++ {
-					qsXorByteWire(&k12Hi0, &k1Wires0[16+i], &k2Wires0[16+i])
-					qsXorByteWire(&k12Lo0, &k1Wires0[i], &k2Wires0[i])
-					qsAddConstByte(&aNext0[i], &k12Hi0, cPub[16+i], isVerifier, delta0)
-					qsAddConstByte(&bNext0[i], &k12Lo0, cPub[i], isVerifier, delta0)
+					qsXorByteWire(k12Hi0, &k1Wires0[16+i], &k2Wires0[16+i])
+					qsXorByteWire(k12Lo0, &k1Wires0[i], &k2Wires0[i])
+					qsAddConstByte(&aNext0[i], k12Hi0, cPub[16+i], isVerifier, delta0)
+					qsAddConstByte(&bNext0[i], k12Lo0, cPub[i], isVerifier, delta0)
 
-					qsXorByteWire(&k12Hi1, &k1Wires1[16+i], &k2Wires1[16+i])
-					qsXorByteWire(&k12Lo1, &k1Wires1[i], &k2Wires1[i])
-					qsAddConstByte(&aNext1[i], &k12Hi1, cPub[16+i], isVerifier, delta1)
-					qsAddConstByte(&bNext1[i], &k12Lo1, cPub[i], isVerifier, delta1)
+					qsXorByteWire(k12Hi1, &k1Wires1[16+i], &k2Wires1[16+i])
+					qsXorByteWire(k12Lo1, &k1Wires1[i], &k2Wires1[i])
+					qsAddConstByte(&aNext1[i], k12Hi1, cPub[16+i], isVerifier, delta1)
+					qsAddConstByte(&bNext1[i], k12Lo1, cPub[i], isVerifier, delta1)
 				}
 			}
 
-			qsInvShiftRowsBlock(&s1_0, &aNext0)
-			qsInvShiftRowsBlock(&s1_1, &aNext1)
+			qsInvShiftRowsBlock(s1_0, aNext0)
+			qsInvShiftRowsBlock(s1_1, aNext1)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate256(&a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate256(qws, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 			}
 
-			qsMixColumnsBlock(&mc0, &aNext0)
-			qsMixColumnsBlock(&mc1, &aNext1)
+			qsMixColumnsBlock(mc0, aNext0, &qws.mcScratch)
+			qsMixColumnsBlock(mc1, aNext1, &qws.mcScratch)
 			for j := 0; j < 16; j++ {
 				qsAddConstByte(&x2_0[j], &mc0[j], roundConstantsP2[r][j], isVerifier, delta0)
 				qsXorByteWire(&t0[j], &b0[j], &bNext0[j])
 				qsAddConstByte(&x2_1[j], &mc1[j], roundConstantsP2[r][j], isVerifier, delta1)
 				qsXorByteWire(&t1[j], &b1[j], &bNext1[j])
 			}
-			qsInvMixColumnsBlock(&imc0, &t0)
-			qsInvShiftRowsBlock(&s2_0, &imc0)
-			qsInvMixColumnsBlock(&imc1, &t1)
-			qsInvShiftRowsBlock(&s2_1, &imc1)
+			qsInvMixColumnsBlock(imc0, t0, &qws.preIMC, &qws.mcScratch)
+			qsInvShiftRowsBlock(s2_0, imc0)
+			qsInvMixColumnsBlock(imc1, t1, &qws.preIMC, &qws.mcScratch)
+			qsInvShiftRowsBlock(s2_1, imc1)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate256(&x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate256(qws, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 			}
 
-			*a0 = aNext0
-			*b0 = bNext0
-			*a1 = aNext1
-			*b1 = bNext1
+			*a0 = *aNext0
+			*b0 = *bNext0
+			*a1 = *aNext1
+			*b1 = *bNext1
 		}
 	}
 
+	*qws = qs256Workspace{}
+	runtime.KeepAlive(qws)
 	return a1Acc, a0OrBVAcc
 }
 
@@ -3059,6 +3279,8 @@ func faestFoldMask128(bitTags [][16]byte, startBit int) (mask [16]byte) {
 		xor16(&mask, &mask, &prod)
 		basis[m/8] = 0
 	}
+	clear(prod[:])
+	runtime.KeepAlive(&prod)
 	return mask
 }
 
@@ -3101,8 +3323,37 @@ func faestTransposeRows(bitTags [][16]byte, rows *[128][640]byte, lExt int) {
 	}
 }
 
+type faestSignWorkspace struct {
+	wFull        [608]byte
+	seedCtxStack [512]byte
+	rootBuf      [32 + 32*32]byte
+	u0           [640]byte
+	cTrees       [32][640]byte
+	qRows0       [128][640]byte
+	hTrees       [32][32]byte
+	curNodes     [1024 * 32]byte
+	nextNodes    [1024 * 32]byte
+	comConcat    [1024 * 32]byte
+	ut           [640]byte
+	rowJ         [640]byte
+	dExt         [640]byte
+	fsStack      [22528]byte
+	bitTagsBuf0  [8 * 640][16]byte
+}
+
+type faestLane1Workspace struct {
+	rows1       [128][640]byte
+	bitTagsBuf1 [8 * 640][16]byte
+}
+
 //go:noinline
 func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
+	ws := allocWorkspace[faestSignWorkspace]()
+	var ws1 *faestLane1Workspace
+	if p.lambda == 32 {
+		ws1 = allocWorkspace[faestLane1Workspace]()
+	}
+
 	var k32, pSeed, cPub [32]byte
 	var pkBytes [64]byte
 	var pkLen int
@@ -3125,7 +3376,7 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	}
 
 	tPub, mPub := faestDeriveTM(&pSeed)
-	var wFull [608]byte
+	wFull := &ws.wFull
 	copy(wFull[0:p.kBytes], sk[0:p.kBytes])
 	if !p.isEM2 {
 		var k2, cDummy [32]byte
@@ -3146,13 +3397,14 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	}
 
 	// Derive salt (32 B) and tau tree root seeds
-	var seedCtxStack [512]byte
 	seedCtxLen := len(sk) + p.lambda + len(msg)
 	var seedCtx []byte
-	if seedCtxLen <= len(seedCtxStack) {
-		seedCtx = seedCtxStack[:seedCtxLen]
+	heapSeedCtx := false
+	if seedCtxLen <= len(ws.seedCtxStack) {
+		seedCtx = ws.seedCtxStack[:seedCtxLen]
 	} else {
 		seedCtx = make([]byte, seedCtxLen)
+		heapSeedCtx = true
 	}
 	copy(seedCtx[0:len(sk)], sk)
 	if optRand != nil {
@@ -3160,21 +3412,26 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	}
 	copy(seedCtx[len(sk)+p.lambda:], msg)
 
-	var rootBuf [32 + 32*32]byte
+	rootBuf := &ws.rootBuf
 	kdfExpandBody(seedCtx, []byte("FAEST-AREION-ROOT"), rootBuf[0:32+p.tau*p.lambda])
-	clear(seedCtx)
-	runtime.KeepAlive(&seedCtxStack)
+	if heapSeedCtx {
+		clear(seedCtx)
+		runtime.KeepAlive(seedCtx)
+	}
 
 	var salt [32]byte
 	copy(salt[:], rootBuf[0:32])
 	copy(sigOut[0:32], salt[:])
 
-	var u0 [640]byte
-	var cTrees [32][640]byte
-	var qRows0, qRows1 [128][640]byte
-	var hTrees [32][32]byte
-	var curNodes, nextNodes, comConcat [1024 * 32]byte
-	var ut, rowJ [640]byte
+	u0 := &ws.u0
+	cTrees := &ws.cTrees
+	qRows0 := &ws.qRows0
+	hTrees := &ws.hTrees
+	curNodes := &ws.curNodes
+	nextNodes := &ws.nextNodes
+	comConcat := &ws.comConcat
+	ut := &ws.ut
+	rowJ := &ws.rowJ
 
 	bitOff := 0
 	for t := 0; t < p.tau; t++ {
@@ -3205,7 +3462,7 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 					if rIdx < 128 {
 						dispatchVOLEXorRowNoWipe(qRows0[rIdx][0:p.lExt], rowJ[0:p.lExt])
 					} else {
-						dispatchVOLEXorRowNoWipe(qRows1[rIdx-128][0:p.lExt], rowJ[0:p.lExt])
+						dispatchVOLEXorRowNoWipe(ws1.rows1[rIdx-128][0:p.lExt], rowJ[0:p.lExt])
 					}
 				}
 			}
@@ -3225,19 +3482,20 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		bitOff += dt
 	}
 
-	var dExt [640]byte
+	dExt := &ws.dExt
 	for i := 0; i < p.lBytes; i++ {
 		dExt[i] = wFull[i] ^ u0[i]
 	}
 
 	// Fiat-Shamir challenge chi
-	var fsStack [22528]byte
 	fsCap := pkLen + len(msg) + 32 + (p.tau-1)*32 + p.lBytes + (p.tau-1)*p.lExt
 	var fsBuf []byte
-	if fsCap <= len(fsStack) {
-		fsBuf = fsStack[:0]
+	heapFSBuf := false
+	if fsCap <= len(ws.fsStack) {
+		fsBuf = ws.fsStack[:0]
 	} else {
 		fsBuf = make([]byte, 0, fsCap)
+		heapFSBuf = true
 	}
 	fsBuf = append(fsBuf, pkBytes[0:pkLen]...)
 	fsBuf = append(fsBuf, msg...)
@@ -3252,14 +3510,17 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	var chi [32]byte
 	kdfExpandBody(fsBuf, []byte("FAEST-FS-CHI"), chi[0:p.lambda])
 	chi[0] |= 0x01
+	if heapFSBuf {
+		clear(fsBuf)
+		runtime.KeepAlive(fsBuf)
+	}
 
 	// Transpose qRows into bit tags and run QuickSilver over GF(2^{8*lambda})
 	var qsU, wPoly [32]byte
-	var bitTagsBuf0 [8 * 640][16]byte
-	bitTags0 := bitTagsBuf0[:8*p.lExt]
+	bitTags0 := ws.bitTagsBuf0[:8*p.lExt]
 
 	if p.lambda == 16 {
-		faestTransposeRows(bitTags0, &qRows0, p.lExt)
+		faestTransposeRows(bitTags0, qRows0, p.lExt)
 		var zeroDelta16 [16]byte
 		a1Acc, a0Acc := faestEvalQuickSilverLane(p, &mPub, &tPub, &cPub, wFull[0:p.lBytes], bitTags0, false, &zeroDelta16, (*[16]byte)(chi[0:16]))
 		qMask := faestFoldMask128(bitTags0, 8*p.lBytes)
@@ -3275,10 +3536,9 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		runtime.KeepAlive(&a0Acc)
 		runtime.KeepAlive(&qMask)
 	} else {
-		var bitTagsBuf1 [8 * 640][16]byte
-		bitTags1 := bitTagsBuf1[:8*p.lExt]
-		faestTransposeRows(bitTags0, &qRows0, p.lExt)
-		faestTransposeRows(bitTags1, &qRows1, p.lExt)
+		bitTags1 := ws1.bitTagsBuf1[:8*p.lExt]
+		faestTransposeRows(bitTags0, qRows0, p.lExt)
+		faestTransposeRows(bitTags1, &ws1.rows1, p.lExt)
 		var zeroDelta32 [32]byte
 		a1Acc, a0Acc := faestEvalQuickSilver256(p, &mPub, &tPub, &cPub, wFull[0:p.lBytes], bitTags0, bitTags1, false, &zeroDelta32, &chi)
 		qMask256 := faestFoldMask256(bitTags0, bitTags1, 8*p.lBytes)
@@ -3290,11 +3550,9 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		clear(a1Acc[:])
 		clear(a0Acc[:])
 		clear(qMask256[:])
-		clear(bitTagsBuf1[:])
 		runtime.KeepAlive(&a1Acc)
 		runtime.KeepAlive(&a0Acc)
 		runtime.KeepAlive(&qMask256)
-		runtime.KeepAlive(&bitTagsBuf1)
 	}
 
 	// Derive opening challenge Delta
@@ -3355,31 +3613,22 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		kdfExpandBody(delta[0:p.lambda], salt[:], sigOut[endOff:p.sigSize])
 	}
 
+	*ws = faestSignWorkspace{}
+	runtime.KeepAlive(ws)
+	if ws1 != nil {
+		*ws1 = faestLane1Workspace{}
+		runtime.KeepAlive(ws1)
+	}
 	clear(k32[:])
 	clear(pSeed[:])
 	clear(cPub[:])
 	clear(pkBytes[:])
 	clear(tPub[:])
 	clear(mPub[:])
-	clear(wFull[:])
-	clear(rootBuf[:])
 	clear(salt[:])
-	clear(u0[:])
-	clear(cTrees[:])
-	clear(qRows0[:])
-	clear(qRows1[:])
-	clear(hTrees[:])
-	clear(curNodes[:])
-	clear(nextNodes[:])
-	clear(comConcat[:])
-	clear(ut[:])
-	clear(rowJ[:])
-	clear(dExt[:])
-	clear(fsStack[:])
 	clear(chi[:])
 	clear(qsU[:])
 	clear(wPoly[:])
-	clear(bitTagsBuf0[:])
 	clear(deltaIn[:])
 	clear(delta[:])
 	clear(pathNode[:])
@@ -3391,25 +3640,10 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	runtime.KeepAlive(&pkBytes)
 	runtime.KeepAlive(&tPub)
 	runtime.KeepAlive(&mPub)
-	runtime.KeepAlive(&wFull)
-	runtime.KeepAlive(&rootBuf)
 	runtime.KeepAlive(&salt)
-	runtime.KeepAlive(&u0)
-	runtime.KeepAlive(&cTrees)
-	runtime.KeepAlive(&qRows0)
-	runtime.KeepAlive(&qRows1)
-	runtime.KeepAlive(&hTrees)
-	runtime.KeepAlive(&curNodes)
-	runtime.KeepAlive(&nextNodes)
-	runtime.KeepAlive(&comConcat)
-	runtime.KeepAlive(&ut)
-	runtime.KeepAlive(&rowJ)
-	runtime.KeepAlive(&dExt)
-	runtime.KeepAlive(&fsStack)
 	runtime.KeepAlive(&chi)
 	runtime.KeepAlive(&qsU)
 	runtime.KeepAlive(&wPoly)
-	runtime.KeepAlive(&bitTagsBuf0)
 	runtime.KeepAlive(&deltaIn)
 	runtime.KeepAlive(&delta)
 	runtime.KeepAlive(&pathNode)
@@ -3424,8 +3658,25 @@ func faestSignCore(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	clobberScratchGPRs()
 }
 
+type faestVerifyWorkspace struct {
+	vRows0      [128][640]byte
+	hTrees      [32][32]byte
+	curNodes    [1024 * 32]byte
+	nextNodes   [1024 * 32]byte
+	comConcat   [1024 * 32]byte
+	rowJ        [640]byte
+	fsStack     [22528]byte
+	bitTagsBuf0 [8 * 640][16]byte
+}
+
 //go:noinline
 func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
+	ws := allocWorkspace[faestVerifyWorkspace]()
+	var ws1 *faestLane1Workspace
+	if p.lambda == 32 {
+		ws1 = allocWorkspace[faestLane1Workspace]()
+	}
+
 	var pSeed, cPub [32]byte
 	if p.kBytes == 16 {
 		copy(pSeed[0:16], pk[0:16])
@@ -3448,10 +3699,12 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 	comOff := sibOff + (8*p.lambda)*p.lambda
 	deltaSig := sig[comOff+(p.tau-1)*p.lambda : comOff+p.tau*p.lambda]
 
-	var vRows0, vRows1 [128][640]byte
-	var hTrees [32][32]byte
-	var curNodes, nextNodes, comConcat [1024 * 32]byte
-	var rowJ [640]byte
+	vRows0 := &ws.vRows0
+	hTrees := &ws.hTrees
+	curNodes := &ws.curNodes
+	nextNodes := &ws.nextNodes
+	comConcat := &ws.comConcat
+	rowJ := &ws.rowJ
 	curSibOff := sibOff
 	bitOff := 0
 
@@ -3505,7 +3758,7 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 					if rIdx < 128 {
 						dispatchVOLEXorRowNoWipe(vRows0[rIdx][0:p.lExt], rowJ[0:p.lExt])
 					} else {
-						dispatchVOLEXorRowNoWipe(vRows1[rIdx-128][0:p.lExt], rowJ[0:p.lExt])
+						dispatchVOLEXorRowNoWipe(ws1.rows1[rIdx-128][0:p.lExt], rowJ[0:p.lExt])
 					}
 				}
 			}
@@ -3518,7 +3771,7 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 				if rIdx < 128 {
 					vRow = vRows0[rIdx][0:p.lExt]
 				} else {
-					vRow = vRows1[rIdx-128][0:p.lExt]
+					vRow = ws1.rows1[rIdx-128][0:p.lExt]
 				}
 				if t > 0 {
 					ct := sig[cOff+(t-1)*p.lExt : cOff+t*p.lExt]
@@ -3534,13 +3787,14 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 		bitOff += dt
 	}
 
-	var fsStack [22528]byte
 	fsCap := len(pk) + len(msg) + 32 + (p.tau-1)*32 + p.lBytes + (p.tau-1)*p.lExt
 	var fsBuf []byte
-	if fsCap <= len(fsStack) {
-		fsBuf = fsStack[:0]
+	heapFSBuf := false
+	if fsCap <= len(ws.fsStack) {
+		fsBuf = ws.fsStack[:0]
 	} else {
 		fsBuf = make([]byte, 0, fsCap)
+		heapFSBuf = true
 	}
 	fsBuf = append(fsBuf, pk...)
 	fsBuf = append(fsBuf, msg...)
@@ -3553,13 +3807,16 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 	var chi [32]byte
 	kdfExpandBody(fsBuf, []byte("FAEST-FS-CHI"), chi[0:p.lambda])
 	chi[0] |= 0x01
+	if heapFSBuf {
+		clear(fsBuf)
+		runtime.KeepAlive(fsBuf)
+	}
 
 	var wVerif [32]byte
-	var bitTagsBuf0 [8 * 640][16]byte
-	bitTags0 := bitTagsBuf0[:8*p.lExt]
+	bitTags0 := ws.bitTagsBuf0[:8*p.lExt]
 
 	if p.lambda == 16 {
-		faestTransposeRows(bitTags0, &vRows0, p.lExt)
+		faestTransposeRows(bitTags0, vRows0, p.lExt)
 		var delta16 [16]byte
 		copy(delta16[:], deltaSig[0:16])
 		_, bvAcc := faestEvalQuickSilverLane(p, &mPub, &tPub, &cPub, nil, bitTags0, true, &delta16, (*[16]byte)(chi[0:16]))
@@ -3574,10 +3831,9 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 		runtime.KeepAlive(&bvAcc)
 		runtime.KeepAlive(&vMask)
 	} else {
-		var bitTagsBuf1 [8 * 640][16]byte
-		bitTags1 := bitTagsBuf1[:8*p.lExt]
-		faestTransposeRows(bitTags0, &vRows0, p.lExt)
-		faestTransposeRows(bitTags1, &vRows1, p.lExt)
+		bitTags1 := ws1.bitTagsBuf1[:8*p.lExt]
+		faestTransposeRows(bitTags0, vRows0, p.lExt)
+		faestTransposeRows(bitTags1, &ws1.rows1, p.lExt)
 		var delta32 [32]byte
 		copy(delta32[:], deltaSig[0:32])
 		_, bvAcc := faestEvalQuickSilver256(p, &mPub, &tPub, &cPub, nil, bitTags0, bitTags1, true, &delta32, &chi)
@@ -3588,11 +3844,9 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 		clear(delta32[:])
 		clear(bvAcc[:])
 		clear(vMask256[:])
-		clear(bitTagsBuf1[:])
 		runtime.KeepAlive(&delta32)
 		runtime.KeepAlive(&bvAcc)
 		runtime.KeepAlive(&vMask256)
-		runtime.KeepAlive(&bitTagsBuf1)
 	}
 
 	var deltaIn [96]byte
@@ -3612,22 +3866,19 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 		runtime.KeepAlive(&expectedTail)
 	}
 
+	*ws = faestVerifyWorkspace{}
+	runtime.KeepAlive(ws)
+	if ws1 != nil {
+		*ws1 = faestLane1Workspace{}
+		runtime.KeepAlive(ws1)
+	}
 	clear(pSeed[:])
 	clear(cPub[:])
 	clear(tPub[:])
 	clear(mPub[:])
 	clear(salt[:])
-	clear(vRows0[:])
-	clear(vRows1[:])
-	clear(hTrees[:])
-	clear(curNodes[:])
-	clear(nextNodes[:])
-	clear(comConcat[:])
-	clear(rowJ[:])
-	clear(fsStack[:])
 	clear(chi[:])
 	clear(wVerif[:])
-	clear(bitTagsBuf0[:])
 	clear(deltaIn[:])
 	clear(deltaPrime[:])
 	runtime.KeepAlive(&pSeed)
@@ -3635,17 +3886,8 @@ func faestVerifyCoreBody(p *faestParams, pk, msg, sig []byte) bool {
 	runtime.KeepAlive(&tPub)
 	runtime.KeepAlive(&mPub)
 	runtime.KeepAlive(&salt)
-	runtime.KeepAlive(&vRows0)
-	runtime.KeepAlive(&vRows1)
-	runtime.KeepAlive(&hTrees)
-	runtime.KeepAlive(&curNodes)
-	runtime.KeepAlive(&nextNodes)
-	runtime.KeepAlive(&comConcat)
-	runtime.KeepAlive(&rowJ)
-	runtime.KeepAlive(&fsStack)
 	runtime.KeepAlive(&chi)
 	runtime.KeepAlive(&wVerif)
-	runtime.KeepAlive(&bitTagsBuf0)
 	runtime.KeepAlive(&deltaIn)
 	runtime.KeepAlive(&deltaPrime)
 	return ok == 1

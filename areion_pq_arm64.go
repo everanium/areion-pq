@@ -15,6 +15,12 @@ func gf128PolyMACPMULLAsm(acc *[16]byte, a, b *byte, count int, chi *[16]byte)
 func voleXorRowNEONAsm(dst, src *byte, n int)
 
 //go:noescape
+func hwXor32Asm(dst, a, b *[32]byte)
+
+//go:noescape
+func hwCtEqBlocks32Asm(a, b *byte, blocks int) uint64
+
+//go:noescape
 func clobberScratchGPRs()
 
 func hasHardwareExtractWitness256() bool {

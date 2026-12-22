@@ -1083,6 +1083,288 @@ func TestCryptoSignerAndMLKEM768(t *testing.T) {
 	}
 }
 
+func TestCryptographicInvariants(t *testing.T) {
+	orig := Tier()
+	defer func() { _ = SetTier(orig) }()
+
+	var key [128]byte
+	var nonce, shared [32]byte
+	for i := range key {
+		key[i] = byte(0x13 + i*7)
+	}
+	for i := range nonce {
+		nonce[i] = byte(0x59 + i*11)
+		shared[i] = byte(0xA3 + i*13)
+	}
+	info := []byte("areion-pq-invariant-hpke-info")
+
+	// 1. Invariant #2a: 2-block and 4-block AD & plaintext chunk-swap non-collision
+	var b0, b1, b2, b3 [64]byte
+	for i := 0; i < 64; i++ {
+		b0[i] = byte(0x11 + i*3)
+		b1[i] = byte(0x47 + i*5)
+		b2[i] = byte(0x83 + i*7)
+		b3[i] = byte(0xC9 + i*9)
+	}
+
+	ad2 := append(append([]byte(nil), b0[:]...), b1[:]...)
+	ptFixed := []byte("invariant-fixed-payload")
+	ct2, tag2 := TEM2SIVEncrypt(&key, &nonce, ad2, ptFixed)
+	hpkeCT2, hpkeTag2 := HPKESealDet(&shared, info, 7, ad2, ptFixed)
+
+	for _, cByte := range []byte{0, 1, 2, 3} {
+		swappedAD := make([]byte, 128)
+		copy(swappedAD[0:64], b1[:])
+		copy(swappedAD[64:128], b0[:])
+		swappedAD[0] ^= cByte
+		swappedAD[64] ^= cByte
+		if _, tagSwap := TEM2SIVEncrypt(&key, &nonce, swappedAD, ptFixed); tagSwap == tag2 {
+			t.Fatalf("2-block AD chunk-swap collided for c=%d", cByte)
+		}
+		if _, ok := TEM2SIVDecrypt(&key, &nonce, swappedAD, ct2, &tag2); ok {
+			t.Fatalf("TEM2SIVDecrypt accepted 2-block swapped AD for c=%d", cByte)
+		}
+		if _, ok := HPKEOpenDet(&shared, info, 7, swappedAD, hpkeCT2, &hpkeTag2); ok {
+			t.Fatalf("HPKEOpenDet accepted 2-block swapped AD for c=%d", cByte)
+		}
+
+		swappedPT := make([]byte, 128)
+		copy(swappedPT[0:64], b1[:])
+		copy(swappedPT[64:128], b0[:])
+		swappedPT[0] ^= cByte
+		swappedPT[64] ^= cByte
+		_, ptTagOrig := TEM2SIVEncrypt(&key, &nonce, ptFixed, ad2)
+		_, ptTagSwap := TEM2SIVEncrypt(&key, &nonce, ptFixed, swappedPT)
+		if ptTagOrig == ptTagSwap {
+			t.Fatalf("2-block plaintext chunk-swap SIV tag collided for c=%d", cByte)
+		}
+	}
+
+	// 4-block SIMD lane swap (B0, B1, B2, B3) vs (B2^c, B3^c, B0^c, B1^c) and (B1^c, B0^c, B3^c, B2^c)
+	ad4 := make([]byte, 256)
+	copy(ad4[0:64], b0[:])
+	copy(ad4[64:128], b1[:])
+	copy(ad4[128:192], b2[:])
+	copy(ad4[192:256], b3[:])
+	ct4, tag4 := TEM2SIVEncrypt(&key, &nonce, ad4, ad4)
+	hpkeCT4, hpkeTag4 := HPKESealDet(&shared, info, 9, ad4, ptFixed)
+	for _, cByte := range []byte{0, 1} {
+		permAD := make([]byte, 256)
+		copy(permAD[0:64], b1[:])
+		copy(permAD[64:128], b0[:])
+		copy(permAD[128:192], b3[:])
+		copy(permAD[192:256], b2[:])
+		permAD[0] ^= cByte
+		permAD[64] ^= cByte
+		permAD[128] ^= cByte
+		permAD[192] ^= cByte
+		if _, ok := TEM2SIVDecrypt(&key, &nonce, permAD, ct4, &tag4); ok {
+			t.Fatalf("TEM2SIVDecrypt accepted 4-block swapped AD for c=%d", cByte)
+		}
+		if _, ok := HPKEOpenDet(&shared, info, 9, permAD, hpkeCT4, &hpkeTag4); ok {
+			t.Fatalf("HPKEOpenDet accepted 4-block swapped AD for c=%d", cByte)
+		}
+		if _, permPTTag := TEM2SIVEncrypt(&key, &nonce, ad4, permAD); permPTTag == tag4 {
+			t.Fatalf("4-block plaintext chunk-swap SIV tag collided for c=%d", cByte)
+		}
+	}
+
+	// 2. Invariant #2b: Self-cancellation resistance A || (A ^ c) vs C || (C ^ c)
+	for _, cByte := range []byte{0, 1, 2} {
+		pairA := make([]byte, 128)
+		pairC := make([]byte, 128)
+		copy(pairA[0:64], b0[:])
+		copy(pairA[64:128], b0[:])
+		pairA[64] ^= cByte
+		copy(pairC[0:64], b2[:])
+		copy(pairC[64:128], b2[:])
+		pairC[64] ^= cByte
+
+		ctSelfA, tagSelfA := TEM2SIVEncrypt(&key, &nonce, pairA, ptFixed)
+		_, tagSelfC := TEM2SIVEncrypt(&key, &nonce, pairC, ptFixed)
+		if tagSelfA == tagSelfC {
+			t.Fatalf("AD self-cancellation tag collided for c=%d", cByte)
+		}
+		if _, ok := TEM2SIVDecrypt(&key, &nonce, pairC, ctSelfA, &tagSelfA); ok {
+			t.Fatalf("TEM2SIVDecrypt accepted self-cancelling AD substitution for c=%d", cByte)
+		}
+		_, tagPTSelfA := TEM2SIVEncrypt(&key, &nonce, ptFixed, pairA)
+		_, tagPTSelfC := TEM2SIVEncrypt(&key, &nonce, ptFixed, pairC)
+		if tagPTSelfA == tagPTSelfC {
+			t.Fatalf("Plaintext self-cancellation tag collided for c=%d", cByte)
+		}
+	}
+
+	// 3. Invariant #2c & #4: Trailing-zero-extension & 0..520 B length sweep cross-tier parity
+	for _, baseLen := range []int{0, 1, 31, 32, 63, 64, 65, 127, 128, 255, 256, 257} {
+		mBase := make([]byte, baseLen)
+		for i := range mBase {
+			mBase[i] = byte(0x21 + i*5)
+		}
+		mExt := append(append([]byte(nil), mBase...), 0x00)
+		_, tagADBase := TEM2SIVEncrypt(&key, &nonce, mBase, ptFixed)
+		_, tagADExt := TEM2SIVEncrypt(&key, &nonce, mExt, ptFixed)
+		if tagADBase == tagADExt {
+			t.Fatalf("AD trailing-zero-extension collided at baseLen=%d", baseLen)
+		}
+		_, tagPTBase := TEM2SIVEncrypt(&key, &nonce, ptFixed, mBase)
+		_, tagPTExt := TEM2SIVEncrypt(&key, &nonce, ptFixed, mExt)
+		if tagPTBase == tagPTExt {
+			t.Fatalf("Plaintext trailing-zero-extension collided at baseLen=%d", baseLen)
+		}
+		var kdfBase, kdfExt [64]byte
+		KDFExpand(mBase, ptFixed, kdfBase[:])
+		KDFExpand(mExt, ptFixed, kdfExt[:])
+		if kdfBase == kdfExt {
+			t.Fatalf("KDFExpand secret trailing-zero-extension collided at baseLen=%d", baseLen)
+		}
+		KDFExpand(ptFixed, mBase, kdfBase[:])
+		KDFExpand(ptFixed, mExt, kdfExt[:])
+		if kdfBase == kdfExt {
+			t.Fatalf("KDFExpand context trailing-zero-extension collided at baseLen=%d", baseLen)
+		}
+	}
+
+	sweepBuf := make([]byte, 520)
+	for i := range sweepBuf {
+		sweepBuf[i] = byte(0x37 + i*13)
+	}
+	if err := SetTier("purego"); err != nil {
+		t.Fatal(err)
+	}
+	refTags := make([][32]byte, 521)
+	for n := 0; n <= 520; n++ {
+		adSlice := sweepBuf[:(n*3)%521]
+		ptSlice := sweepBuf[:n]
+		_, refTags[n] = TEM2SIVEncrypt(&key, &nonce, adSlice, ptSlice)
+	}
+	for _, tier := range AvailableTiers() {
+		if tier == "purego" {
+			continue
+		}
+		if err := SetTier(tier); err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; n <= 520; n++ {
+			adSlice := sweepBuf[:(n*3)%521]
+			ptSlice := sweepBuf[:n]
+			ct, gotTag := TEM2SIVEncrypt(&key, &nonce, adSlice, ptSlice)
+			if gotTag != refTags[n] {
+				t.Fatalf("[%s] TEM2SIV tag mismatch vs purego at len=%d", tier, n)
+			}
+			dec, ok := TEM2SIVDecrypt(&key, &nonce, adSlice, ct, &gotTag)
+			if !ok || !bytes.Equal(dec, ptSlice) {
+				t.Fatalf("[%s] TEM2SIV decrypt roundtrip failed at len=%d", tier, n)
+			}
+		}
+	}
+	_ = SetTier(orig)
+
+	// 4. Invariant #1: First-order 4-point non-affinity f(a) ^ f(b) ^ f(c) ^ f(a^b^c) != 0
+	assertNonZero := func(name string, slices ...[]byte) {
+		t.Helper()
+		var sum byte
+		for i := range slices[0] {
+			v := byte(0)
+			for _, s := range slices {
+				v ^= s[i]
+			}
+			sum |= v
+		}
+		if sum == 0 {
+			t.Fatalf("first-order affinity violation (4-point XOR vanished) in %s", name)
+		}
+	}
+
+	inA := make([]byte, 96)
+	inB := make([]byte, 96)
+	inC := make([]byte, 96)
+	inABC := make([]byte, 96)
+	for i := 0; i < 96; i++ {
+		inA[i] = byte(0x15 + i*3)
+		inB[i] = byte(0x6B + i*7)
+		inC[i] = byte(0xC2 + i*11)
+		inABC[i] = inA[i] ^ inB[i] ^ inC[i]
+	}
+
+	// KDFExpand (in secret and in context)
+	var kOutA, kOutB, kOutC, kOutABC [64]byte
+	KDFExpand(inA, info, kOutA[:])
+	KDFExpand(inB, info, kOutB[:])
+	KDFExpand(inC, info, kOutC[:])
+	KDFExpand(inABC, info, kOutABC[:])
+	assertNonZero("KDFExpand(secret)", kOutA[:], kOutB[:], kOutC[:], kOutABC[:])
+
+	KDFExpand(info, inA, kOutA[:])
+	KDFExpand(info, inB, kOutB[:])
+	KDFExpand(info, inC, kOutC[:])
+	KDFExpand(info, inABC, kOutABC[:])
+	assertNonZero("KDFExpand(context)", kOutA[:], kOutB[:], kOutC[:], kOutABC[:])
+
+	// TEM2SIVEncrypt (ciphertext and tag)
+	sivCTA, sivTagA := TEM2SIVEncrypt(&key, &nonce, inA[:48], inA)
+	sivCTB, sivTagB := TEM2SIVEncrypt(&key, &nonce, inA[:48], inB)
+	sivCTC, sivTagC := TEM2SIVEncrypt(&key, &nonce, inA[:48], inC)
+	sivCTABC, sivTagABC := TEM2SIVEncrypt(&key, &nonce, inA[:48], inABC)
+	assertNonZero("TEM2SIVEncrypt(ciphertext)", sivCTA, sivCTB, sivCTC, sivCTABC)
+	assertNonZero("TEM2SIVEncrypt(tag)", sivTagA[:], sivTagB[:], sivTagC[:], sivTagABC[:])
+
+	// SLH-DSA tweakable hashes & PRFs
+	var pkSeed16 [16]byte
+	var kPub64, kSK64 [64]byte
+	copy(pkSeed16[:], inA[:16])
+	copy(kPub64[:], key[:64])
+	copy(kSK64[:], key[64:128])
+	adA := (*[32]byte)(inA[0:32])
+	adB := (*[32]byte)(inB[0:32])
+	adC := (*[32]byte)(inC[0:32])
+	adABC := (*[32]byte)(inABC[0:32])
+
+	p128A, p128B, p128C, p128ABC := SLHPRF128(&kSK64, adA), SLHPRF128(&kSK64, adB), SLHPRF128(&kSK64, adC), SLHPRF128(&kSK64, adABC)
+	assertNonZero("SLHPRF128", p128A[:], p128B[:], p128C[:], p128ABC[:])
+
+	p256A, p256B, p256C, p256ABC := SLHPRF256(&kSK64, adA), SLHPRF256(&kSK64, adB), SLHPRF256(&kSK64, adC), SLHPRF256(&kSK64, adABC)
+	assertNonZero("SLHPRF256", p256A[:], p256B[:], p256C[:], p256ABC[:])
+
+	adrs4A := [4][32]byte{*adA, *adA, *adA, *adA}
+	adrs4B := [4][32]byte{*adB, *adB, *adB, *adB}
+	adrs4C := [4][32]byte{*adC, *adC, *adC, *adC}
+	adrs4ABC := [4][32]byte{*adABC, *adABC, *adABC, *adABC}
+	px4A, px4B, px4C, px4ABC := SLHPRF256x4(&kSK64, &adrs4A), SLHPRF256x4(&kSK64, &adrs4B), SLHPRF256x4(&kSK64, &adrs4C), SLHPRF256x4(&kSK64, &adrs4ABC)
+	assertNonZero("SLHPRF256x4", px4A[0][:], px4B[0][:], px4C[0][:], px4ABC[0][:])
+
+	m16A, m16B, m16C, m16ABC := (*[16]byte)(inA[0:16]), (*[16]byte)(inB[0:16]), (*[16]byte)(inC[0:16]), (*[16]byte)(inABC[0:16])
+	m16R := (*[16]byte)(inA[16:32])
+	m32R := (*[32]byte)(inA[32:64])
+
+	f128A, f128B, f128C, f128ABC := SLHF128(&pkSeed16, &kPub64, adA, m16A), SLHF128(&pkSeed16, &kPub64, adA, m16B), SLHF128(&pkSeed16, &kPub64, adA, m16C), SLHF128(&pkSeed16, &kPub64, adA, m16ABC)
+	assertNonZero("SLHF128", f128A[:], f128B[:], f128C[:], f128ABC[:])
+
+	f256A, f256B, f256C, f256ABC := SLHF256(&kPub64, adA, adA), SLHF256(&kPub64, adA, adB), SLHF256(&kPub64, adA, adC), SLHF256(&kPub64, adA, adABC)
+	assertNonZero("SLHF256", f256A[:], f256B[:], f256C[:], f256ABC[:])
+
+	ftA, ftB, ftC, ftABC := SLHFTEM256(&kPub64, adA, adA), SLHFTEM256(&kPub64, adA, adB), SLHFTEM256(&kPub64, adA, adC), SLHFTEM256(&kPub64, adA, adABC)
+	assertNonZero("SLHFTEM256", ftA[:], ftB[:], ftC[:], ftABC[:])
+
+	h128A, h128B, h128C, h128ABC := SLHH128(&pkSeed16, &kPub64, adA, m16A, m16R), SLHH128(&pkSeed16, &kPub64, adA, m16B, m16R), SLHH128(&pkSeed16, &kPub64, adA, m16C, m16R), SLHH128(&pkSeed16, &kPub64, adA, m16ABC, m16R)
+	assertNonZero("SLHH128", h128A[:], h128B[:], h128C[:], h128ABC[:])
+
+	h256A, h256B, h256C, h256ABC := SLHH256(&kPub64, adA, adA, m32R), SLHH256(&kPub64, adA, adB, m32R), SLHH256(&kPub64, adA, adC, m32R), SLHH256(&kPub64, adA, adABC, m32R)
+	assertNonZero("SLHH256", h256A[:], h256B[:], h256C[:], h256ABC[:])
+
+	tl128A := SLHTl128(&kPub64, adA, [][16]byte{*m16A, *m16R})
+	tl128B := SLHTl128(&kPub64, adA, [][16]byte{*m16B, *m16R})
+	tl128C := SLHTl128(&kPub64, adA, [][16]byte{*m16C, *m16R})
+	tl128ABC := SLHTl128(&kPub64, adA, [][16]byte{*m16ABC, *m16R})
+	assertNonZero("SLHTl128", tl128A[:], tl128B[:], tl128C[:], tl128ABC[:])
+
+	tl256A := SLHTl256(&kPub64, adA, [][32]byte{*adA, *m32R})
+	tl256B := SLHTl256(&kPub64, adA, [][32]byte{*adB, *m32R})
+	tl256C := SLHTl256(&kPub64, adA, [][32]byte{*adC, *m32R})
+	tl256ABC := SLHTl256(&kPub64, adA, [][32]byte{*adABC, *m32R})
+	assertNonZero("SLHTl256", tl256A[:], tl256B[:], tl256C[:], tl256ABC[:])
+}
+
 func BenchmarkGF128Mul(b *testing.B) {
 	var out, x, y [16]byte
 	x[0] = 0x53

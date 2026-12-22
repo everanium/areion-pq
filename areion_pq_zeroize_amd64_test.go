@@ -166,6 +166,35 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		}
 	}
 
+	{
+		xa := new([32]byte)
+		xb := new([32]byte)
+		xd := new([32]byte)
+		ca := new([288]byte)
+		cb := new([288]byte)
+		cz := new([288]byte)
+		for i := 0; i < 32; i++ {
+			xa[i] = byte(0x27 + i*5)
+			xb[i] = byte(0x9B + i*7)
+		}
+		for i := 0; i < 288; i++ {
+			ca[i] = byte(0x31 + i*3)
+			cb[i] = ca[i]
+		}
+		if written := captureAreionFrameAndRegResidue(func() {
+			hwXor32Asm(xd, xa, xb)
+			if hwCtEqBlocks32Asm(&ca[0], &cb[0], 9) != 1 || hwCtEqBlocks32Asm(&ca[0], &cz[0], 9) != 0 {
+				t.Errorf("[%s] hwCtEqBlocks32Asm unexpected verdict", tier)
+			}
+		}, res); written == 0 {
+			t.Fatalf("[%s] hwXor32Asm/hwCtEqBlocks32Asm: probe missed stack window", tier)
+		}
+		targets := bytesToNonZeroWords(xa[:], xb[:], xd[:], ca[:])
+		if word, off, found := scanForAreionWords(res, targets); found {
+			t.Fatalf("[%s] hwXor32Asm/hwCtEqBlocks32Asm leaked word %#016x at offset %d", tier, word, off)
+		}
+	}
+
 	switch tier {
 	case "aesni":
 		runExtract("areion256ExtractWitnessAsm", areion256ExtractWitnessAsm)

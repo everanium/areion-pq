@@ -30,6 +30,12 @@ func voleXorRowAVX2Asm(dst, src *byte, n int)
 func voleXorRowAVX512Asm(dst, src *byte, n int)
 
 //go:noescape
+func hwXor32Asm(dst, a, b *[32]byte)
+
+//go:noescape
+func hwCtEqBlocks32Asm(a, b *byte, blocks int) uint64
+
+//go:noescape
 func clobberScratchGPRs()
 
 func hasHardwareExtractWitness256() bool {

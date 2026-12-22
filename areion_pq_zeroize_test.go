@@ -315,12 +315,38 @@ func TestFusedKernelsLeaveNoSecretInFrame(t *testing.T) {
 				t.Fatalf("[%s] ExtractWitnessEM2_256 leaked word %#016x at offset %d", tier, word, off)
 			}
 
+			wZero288 := new([288]byte)
+			wZero576 := new([576]byte)
 			if written := captureAreionFrameAndRegResidue(func() {
-				_ = VerifyWitnessEM2_256(m, cEM2, k1, k2, wEM2)
+				if !VerifyWitness256(m, cPub, k1, k2, wPub) || VerifyWitness256(m, cPub, k1, k2, wZero288) {
+					t.Errorf("[%s] VerifyWitness256 unexpected verdict", tier)
+				}
+			}, res); written == 0 {
+				t.Fatalf("[%s] VerifyWitness256: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], k2[:], cPub[:], wPub[:])); found {
+				t.Fatalf("[%s] VerifyWitness256 leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionFrameAndRegResidue(func() {
+				if !VerifyWitness256P2(m, cP2, k1, k2, wP2) || VerifyWitness256P2(m, cP2, k1, k2, wZero288) {
+					t.Errorf("[%s] VerifyWitness256P2 unexpected verdict", tier)
+				}
+			}, res); written == 0 {
+				t.Fatalf("[%s] VerifyWitness256P2: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], k2[:], cP2[:], wP2[:])); found {
+				t.Fatalf("[%s] VerifyWitness256P2 leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionFrameAndRegResidue(func() {
+				if !VerifyWitnessEM2_256(m, cEM2, k1, k2, wEM2) || VerifyWitnessEM2_256(m, cEM2, k1, k2, wZero576) {
+					t.Errorf("[%s] VerifyWitnessEM2_256 unexpected verdict", tier)
+				}
 			}, res); written == 0 {
 				t.Fatalf("[%s] VerifyWitnessEM2_256: probe missed stack window", tier)
 			}
-			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], k2[:], cEM2[:])); found {
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], k2[:], cEM2[:], wEM2[:])); found {
 				t.Fatalf("[%s] VerifyWitnessEM2_256 leaked word %#016x at offset %d", tier, word, off)
 			}
 
@@ -514,6 +540,20 @@ func TestFreshGoroutineStackNoSplitDuringWipe(t *testing.T) {
 		checkFreshGoroutine(t, tier, "faestKeygen128Core", func() {
 			_, _ = faestKeygen128Core(&secret)
 		})
+		var fSeed128 [32]byte
+		var fOpt128 [16]byte
+		fSeed128[0] = 0x51
+		fOpt128[0] = 0x62
+		_, fSK128 := FAESTKeygen128f(&fSeed128)
+		checkFreshGoroutine(t, tier, "FAESTSign128f", func() {
+			_ = FAESTSign128f(&fSK128, ad, &fOpt128)
+		})
+		var sSeed128 [48]byte
+		sSeed128[0] = 0x73
+		_, sSK128 := SLHDSAKeygen128f(&sSeed128)
+		checkFreshGoroutine(t, tier, "SLHDSASign128f", func() {
+			_ = SLHDSASign128f(&sSK128, ad, &fOpt128)
+		})
 		if tier == "purego" {
 			checkFreshGoroutine(t, tier, "ExtractWitness256", func() {
 				var c [32]byte
@@ -530,5 +570,231 @@ func TestFreshGoroutineStackNoSplitDuringWipe(t *testing.T) {
 				_ = GF128Mul(&a, &b)
 			})
 		}
+	}
+}
+
+const (
+	areionDeepResidueWindow = 512 << 10
+	areionDeepStackWords    = areionDeepResidueWindow / 8
+)
+
+//go:noinline
+func areionDeepResidueGrow(depth, i int) byte {
+	var pad [32 << 10]byte
+	pad[i] = 1
+	if depth > 1 {
+		pad[0] ^= areionDeepResidueGrow(depth-1, i)
+	}
+	return pad[(i+1)%len(pad)]
+}
+
+//go:noinline
+func leakyDeepAreionFrame(depth int, secret uint64, i int) uint64 {
+	var frame [4096]uint64
+	if depth > 1 {
+		frame[0] = leakyDeepAreionFrame(depth-1, secret, i)
+	} else {
+		frame[128] = secret
+		frame[129] = secret
+	}
+	areionPQSink = frame[(128+i)%len(frame)]
+	return areionPQSink
+}
+
+//go:noinline
+//go:nocheckptr
+func captureAreionDeepStackResidue(call func(), dst []uint64) int {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		areionDeepResidueGrow(32, 0)
+		var anchor uint64
+		top := unsafe.Add(unsafe.Pointer(&anchor), -areionResidueGap)
+		for i := range dst {
+			*(*uint64)(unsafe.Add(top, -8*(i+1))) = areionResidueSentinel
+		}
+		areionDeepCall(call, 0)
+		for i := range dst {
+			dst[i] = *(*uint64)(unsafe.Add(top, -8*(i+1)))
+		}
+	}()
+	<-done
+	written := 0
+	for _, w := range dst {
+		if w != areionResidueSentinel {
+			written++
+		}
+	}
+	return written
+}
+
+//go:noinline
+func areionDeepCall(fn func(), i int) byte {
+	var pad [areionResiduePad]byte
+	pad[i] = 1
+	fn()
+	return pad[(i+7)%len(pad)]
+}
+
+func scanForAreionDeepWords(window []uint64, targets []uint64) (uint64, int, bool) {
+	for i, w := range window {
+		if w == 0 || w == areionResidueSentinel {
+			continue
+		}
+		for _, t := range targets {
+			if t != 0 && w == t {
+				return t, i * 8, true
+			}
+			if m32, ok := matchWord32On32Bit(w, t); ok {
+				return m32, i * 8, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func TestDeepSignatureStackAndRegZeroization(t *testing.T) {
+	if raceEnabled {
+		t.Skip("skipping raw stack/register frame inspection under -race instrumentation")
+	}
+
+	deepRes := make([]uint64, areionDeepStackWords)
+	regRes := new([areionTotalWords]uint64)
+
+	t.Run("NegativeControl_DeepStack", func(t *testing.T) {
+		const canary = uint64(0xCAFEBABE2468ACE1)
+		written := captureAreionDeepStackResidue(func() {
+			_ = leakyDeepAreionFrame(7, canary, 0)
+		}, deepRes)
+		runtime.KeepAlive(areionPQSink)
+		if written == 0 {
+			t.Fatal("deep negative control failed: probe missed 512 KiB stack window")
+		}
+		if _, _, found := scanForAreionDeepWords(deepRes, []uint64{canary}); !found {
+			t.Fatal("deep negative control failed: 200 KiB deep stack canary was not detected")
+		}
+	})
+
+	origTier := Tier()
+	defer func() { _ = SetTier(origTier) }()
+
+	tiersToTest := []string{"purego"}
+	if origTier != "purego" {
+		tiersToTest = append(tiersToTest, origTier)
+	}
+
+	msg := []byte("areion-pq-deep-zeroize-signature-message")
+
+	// Prepare FAEST-128f secret key and raw internal witness targets
+	fSeed128 := new([32]byte)
+	fOpt128 := new([16]byte)
+	for i := range fSeed128 {
+		fSeed128[i] = byte(0x31 + i*5)
+	}
+	for i := range fOpt128 {
+		fOpt128[i] = byte(0x91 + i*7)
+	}
+	_, fSK128 := FAESTKeygen128f(fSeed128)
+	var k32_128, pSeed128, k2_128, cDummy [32]byte
+	var w256_128 [288]byte
+	copy(k32_128[0:16], fSK128[0:16])
+	copy(k32_128[16:32], fSK128[0:16])
+	copy(pSeed128[0:16], fSK128[16:32])
+	copy(pSeed128[16:32], fSK128[16:32])
+	tPub128, mPub128 := faestDeriveTM(&pSeed128)
+	k2_128 = MulOrtho256(&tPub128, &k32_128)
+	ExtractWitness256(&cDummy, &w256_128, &mPub128, &k32_128, &k2_128)
+	faest128Targets := bytesToNonZeroWords(fSeed128[0:16], k32_128[:], k2_128[:], w256_128[:])
+
+	// Prepare FAEST-EM2-256f secret key and raw internal 576-byte witness targets
+	fSeed256 := new([64]byte)
+	fOpt256 := new([32]byte)
+	for i := range fSeed256 {
+		fSeed256[i] = byte(0x43 + i*3)
+	}
+	for i := range fOpt256 {
+		fOpt256[i] = byte(0xA7 + i*5)
+	}
+	_, fSKEM2 := FAESTEM2Keygen256f(fSeed256)
+	var k32_256, pSeed256, k2_256 [32]byte
+	var wEM2 [576]byte
+	copy(k32_256[:], fSKEM2[0:32])
+	copy(pSeed256[:], fSKEM2[32:64])
+	_, mPub256 := faestDeriveTM(&pSeed256)
+	k2_256 = OrthoSigma256(&k32_256)
+	ExtractWitnessEM2_256(&cDummy, &wEM2, &mPub256, &k32_256, &k2_256)
+	faestEM2Targets := bytesToNonZeroWords(fSeed256[0:32], k2_256[:], wEM2[:])
+
+	// Prepare SLH-DSA-128f secret key and expanded kSK targets
+	sSeed48 := new([48]byte)
+	for i := range sSeed48 {
+		sSeed48[i] = byte(0x57 + i*7)
+	}
+	_, sSK128 := SLHDSAKeygen128f(sSeed48)
+	_, sKSK128 := SLHExpandSeed128((*[16]byte)(sSeed48[32:48]), (*[16]byte)(sSeed48[0:16]))
+	slh128Targets := bytesToNonZeroWords(sSeed48[0:32], sKSK128[:])
+
+	sig128Out := new([FAEST128fSigSize]byte)
+	sigEM2Out := new([FAESTEM2256fSigSize]byte)
+	sigSLHOut := new([SLHDSA128fSigSize]byte)
+
+	for _, tier := range tiersToTest {
+		t.Run("tier="+tier, func(t *testing.T) {
+			if err := SetTier(tier); err != nil {
+				t.Fatalf("SetTier(%s): %v", tier, err)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sig128Out = FAESTSign128f(&fSK128, msg, fOpt128)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] FAESTSign128f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, faest128Targets); found {
+				t.Fatalf("[%s] FAESTSign128f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sig128Out = FAESTSign128f(&fSK128, msg, fOpt128)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] FAESTSign128f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, faest128Targets); found {
+				t.Fatalf("[%s] FAESTSign128f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sigEM2Out = FAESTEM2Sign256f(&fSKEM2, msg, fOpt256)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] FAESTEM2Sign256f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, faestEM2Targets); found {
+				t.Fatalf("[%s] FAESTEM2Sign256f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sigEM2Out = FAESTEM2Sign256f(&fSKEM2, msg, fOpt256)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] FAESTEM2Sign256f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, faestEM2Targets); found {
+				t.Fatalf("[%s] FAESTEM2Sign256f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sigSLHOut = SLHDSASign128f(&sSK128, msg, fOpt128)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] SLHDSASign128f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, slh128Targets); found {
+				t.Fatalf("[%s] SLHDSASign128f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sigSLHOut = SLHDSASign128f(&sSK128, msg, fOpt128)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] SLHDSASign128f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, slh128Targets); found {
+				t.Fatalf("[%s] SLHDSASign128f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+		})
 	}
 }
