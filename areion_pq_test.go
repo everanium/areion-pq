@@ -549,6 +549,259 @@ func TestFAESTSignaturesAllVariantsAndTamper(t *testing.T) {
 	_, _ = faestEvalQuickSilverLane(&faestParamsEM2256s, &qsM, &qsT, &qsC, nil, qsTags0, true, &qsDelta16, &qsChi16)
 }
 
+func TestFAESTCorruptedSecretKeyPublicSuffixImmunity(t *testing.T) {
+	orig := Tier()
+	defer func() { _ = SetTier(orig) }()
+
+	var seed128, altSeed128 [32]byte
+	var seed256, altSeed256 [64]byte
+	for i := range seed128 {
+		seed128[i] = byte(0x21 + i)
+		altSeed128[i] = byte(0x91 + 3*i)
+	}
+	for i := range seed256 {
+		seed256[i] = byte(0x41 + i)
+		altSeed256[i] = byte(0xB1 + 5*i)
+	}
+	msgShort := []byte("FAEST-Areion canonical c_pub re-derivation regression message")
+	msgLong := make([]byte, 600)
+	for i := range msgLong {
+		msgLong[i] = byte(0x37 + 13*i)
+	}
+
+	altPK128, _ := FAESTKeygen128f(&altSeed128)
+	altPK256, _ := FAESTKeygen256f(&altSeed256)
+
+	corrupt128 := func(sk [64]byte, mode int) [64]byte {
+		out := sk
+		switch mode {
+		case 0:
+			out[32] ^= 0x01
+		case 1:
+			out[63] ^= 0x80
+		case 2:
+			clear(out[32:64])
+		case 3:
+			for i := 32; i < 64; i++ {
+				out[i] = 0xFF
+			}
+		default:
+			copy(out[32:64], altPK128[16:48])
+		}
+		return out
+	}
+
+	corrupt256 := func(sk [96]byte, mode int) [96]byte {
+		out := sk
+		switch mode {
+		case 0:
+			out[64] ^= 0x01
+		case 1:
+			out[95] ^= 0x80
+		case 2:
+			clear(out[64:96])
+		case 3:
+			for i := 64; i < 96; i++ {
+				out[i] = 0xFF
+			}
+		default:
+			copy(out[64:96], altPK256[32:64])
+		}
+		return out
+	}
+
+	var opts128 [3][16]byte
+	var opts256 [3][32]byte
+	for q := 0; q < 3; q++ {
+		for i := 0; i < 16; i++ {
+			opts128[q][i] = byte(0x10*q + i + 1)
+		}
+		for i := 0; i < 32; i++ {
+			opts256[q][i] = byte(0x20*q + i + 1)
+		}
+	}
+
+	check128 := func(
+		name string,
+		variant string,
+		keygen func(*[32]byte) ([48]byte, [64]byte),
+		sign func(*[64]byte, []byte, *[16]byte) []byte,
+		verify func(*[48]byte, []byte, []byte) bool,
+		msg []byte,
+		skipSlow bool,
+	) {
+		if skipSlow && raceEnabled {
+			return
+		}
+		pk, sk := keygen(&seed128)
+		refDet := sign(&sk, msg, nil)
+		if !verify(&pk, msg, refDet) {
+			t.Fatalf("%s: valid deterministic signature failed verify", name)
+		}
+		maxQ := 3
+		modes := []int{0, 1, 2, 3, 4}
+		if skipSlow {
+			maxQ = 1
+			modes = []int{0, 4}
+		}
+		var refHedged [3][]byte
+		for q := 0; q < maxQ; q++ {
+			refHedged[q] = sign(&sk, msg, &opts128[q])
+			if !verify(&pk, msg, refHedged[q]) {
+				t.Fatalf("%s: valid hedged signature %d failed verify", name, q)
+			}
+		}
+
+		for idx, mode := range modes {
+			badSK := corrupt128(sk, mode)
+			var badPK [48]byte
+			copy(badPK[0:16], pk[0:16])
+			copy(badPK[16:48], badSK[32:64])
+
+			gotDet := sign(&badSK, msg, nil)
+			if !bytes.Equal(gotDet, refDet) {
+				t.Fatalf("%s [mode=%d]: corrupted sk[32:64] altered deterministic signature", name, mode)
+			}
+			if idx == 0 && verify(&badPK, msg, gotDet) {
+				t.Fatalf("%s [mode=%d]: signature unexpectedly verified under mismatched pk", name, mode)
+			}
+
+			for q := 0; q < maxQ; q++ {
+				gotHedged := sign(&badSK, msg, &opts128[q])
+				if !bytes.Equal(gotHedged, refHedged[q]) {
+					t.Fatalf("%s [mode=%d q=%d]: corrupted sk[32:64] altered hedged signature", name, mode, q)
+				}
+			}
+
+			if idx == 0 {
+				priv := &FAESTPrivateKey{
+					Variant: variant,
+					Bytes:   append([]byte(nil), badSK[:]...),
+					Pub:     FAESTPublicKey{Variant: variant, Bytes: append([]byte(nil), badPK[:]...)},
+				}
+				signerSig, err := priv.Sign(bytes.NewReader(opts128[0][:]), msg, crypto.Hash(0))
+				if err != nil {
+					t.Fatalf("%s [mode=%d]: FAESTPrivateKey.Sign error: %v", name, mode, err)
+				}
+				if !bytes.Equal(signerSig, refHedged[0]) {
+					t.Fatalf("%s [mode=%d]: FAESTPrivateKey.Sign altered signature under corrupted sk suffix", name, mode)
+				}
+			}
+		}
+	}
+
+	check256 := func(
+		name string,
+		variant string,
+		keygen func(*[64]byte) ([64]byte, [96]byte),
+		sign func(*[96]byte, []byte, *[32]byte) []byte,
+		verify func(*[64]byte, []byte, []byte) bool,
+		msg []byte,
+		skipSlow bool,
+	) {
+		if skipSlow && raceEnabled {
+			return
+		}
+		pk, sk := keygen(&seed256)
+		refDet := sign(&sk, msg, nil)
+		if !verify(&pk, msg, refDet) {
+			t.Fatalf("%s: valid deterministic signature failed verify", name)
+		}
+		maxQ := 3
+		modes := []int{0, 1, 2, 3, 4}
+		if skipSlow {
+			maxQ = 1
+			modes = []int{0, 4}
+		}
+		var refHedged [3][]byte
+		for q := 0; q < maxQ; q++ {
+			refHedged[q] = sign(&sk, msg, &opts256[q])
+			if !verify(&pk, msg, refHedged[q]) {
+				t.Fatalf("%s: valid hedged signature %d failed verify", name, q)
+			}
+		}
+
+		for idx, mode := range modes {
+			badSK := corrupt256(sk, mode)
+			var badPK [64]byte
+			copy(badPK[0:32], pk[0:32])
+			copy(badPK[32:64], badSK[64:96])
+
+			gotDet := sign(&badSK, msg, nil)
+			if !bytes.Equal(gotDet, refDet) {
+				t.Fatalf("%s [mode=%d]: corrupted sk[64:96] altered deterministic signature", name, mode)
+			}
+			if idx == 0 && verify(&badPK, msg, gotDet) {
+				t.Fatalf("%s [mode=%d]: signature unexpectedly verified under mismatched pk", name, mode)
+			}
+
+			for q := 0; q < maxQ; q++ {
+				gotHedged := sign(&badSK, msg, &opts256[q])
+				if !bytes.Equal(gotHedged, refHedged[q]) {
+					t.Fatalf("%s [mode=%d q=%d]: corrupted sk[64:96] altered hedged signature", name, mode, q)
+				}
+			}
+
+			if idx == 0 {
+				priv := &FAESTPrivateKey{
+					Variant: variant,
+					Bytes:   append([]byte(nil), badSK[:]...),
+					Pub:     FAESTPublicKey{Variant: variant, Bytes: append([]byte(nil), badPK[:]...)},
+				}
+				signerSig, err := priv.Sign(bytes.NewReader(opts256[0][:]), msg, crypto.Hash(0))
+				if err != nil {
+					t.Fatalf("%s [mode=%d]: FAESTPrivateKey.Sign error: %v", name, mode, err)
+				}
+				if !bytes.Equal(signerSig, refHedged[0]) {
+					t.Fatalf("%s [mode=%d]: FAESTPrivateKey.Sign altered signature under corrupted sk suffix", name, mode)
+				}
+			}
+		}
+	}
+
+	check128("FAEST-128s", "128s", FAESTKeygen128s,
+		func(sk *[64]byte, m []byte, o *[16]byte) []byte { s := FAESTSign128s(sk, m, o); return s[:] },
+		func(pk *[48]byte, m, s []byte) bool { return FAESTVerify128s(pk, m, (*[6448]byte)(s)) },
+		msgShort, true)
+	check128("FAEST-128f", "128f", FAESTKeygen128f,
+		func(sk *[64]byte, m []byte, o *[16]byte) []byte { s := FAESTSign128f(sk, m, o); return s[:] },
+		func(pk *[48]byte, m, s []byte) bool { return FAESTVerify128f(pk, m, (*[7456]byte)(s)) },
+		msgLong, false)
+	check256("FAEST-256s", "256s", FAESTKeygen256s,
+		func(sk *[96]byte, m []byte, o *[32]byte) []byte { s := FAESTSign256s(sk, m, o); return s[:] },
+		func(pk *[64]byte, m, s []byte) bool { return FAESTVerify256s(pk, m, (*[18208]byte)(s)) },
+		msgShort, true)
+	check256("FAEST-256f", "256f", FAESTKeygen256f,
+		func(sk *[96]byte, m []byte, o *[32]byte) []byte { s := FAESTSign256f(sk, m, o); return s[:] },
+		func(pk *[64]byte, m, s []byte) bool { return FAESTVerify256f(pk, m, (*[20512]byte)(s)) },
+		msgShort, false)
+	check256("FAEST-EM2-256s", "em2-256s", FAESTEM2Keygen256s,
+		func(sk *[96]byte, m []byte, o *[32]byte) []byte { s := FAESTEM2Sign256s(sk, m, o); return s[:] },
+		func(pk *[64]byte, m, s []byte) bool { return FAESTEM2Verify256s(pk, m, (*[25696]byte)(s)) },
+		msgShort, true)
+	check256("FAEST-EM2-256f", "em2-256f", FAESTEM2Keygen256f,
+		func(sk *[96]byte, m []byte, o *[32]byte) []byte { s := FAESTEM2Sign256f(sk, m, o); return s[:] },
+		func(pk *[64]byte, m, s []byte) bool { return FAESTEM2Verify256f(pk, m, (*[30368]byte)(s)) },
+		msgLong, false)
+
+	// Cross-tier parity under corrupted sk trailing c_pub bytes
+	pk128, sk128 := FAESTKeygen128f(&seed128)
+	bad128 := corrupt128(sk128, 4)
+	if err := SetTier("purego"); err != nil {
+		t.Fatal(err)
+	}
+	pureSig := FAESTSign128f(&bad128, msgShort, &opts128[1])
+	for _, tier := range AvailableTiers() {
+		if err := SetTier(tier); err != nil {
+			t.Fatal(err)
+		}
+		got := FAESTSign128f(&bad128, msgShort, &opts128[1])
+		if got != pureSig || !FAESTVerify128f(&pk128, msgShort, &got) {
+			t.Fatalf("[%s] cross-tier corrupted-sk FAESTSign128f mismatch", tier)
+		}
+	}
+}
+
 func TestSLHDSATweakableHashesAndSignatures(t *testing.T) {
 	orig := Tier()
 	defer func() { _ = SetTier(orig) }()

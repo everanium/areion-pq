@@ -3356,48 +3356,40 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 
 	var k32, pSeed, cPub [32]byte
 	var pkBytes [64]byte
-	var pkLen int
 	if p.kBytes == 16 {
 		copy(k32[0:16], sk[0:16])
 		copy(k32[16:32], sk[0:16])
 		copy(pSeed[0:16], sk[16:32])
 		copy(pSeed[16:32], sk[16:32])
-		copy(cPub[:], sk[32:64])
-		copy(pkBytes[0:16], sk[16:32])
-		copy(pkBytes[16:48], sk[32:64])
-		pkLen = 48
 	} else {
 		copy(k32[:], sk[0:32])
 		copy(pSeed[:], sk[32:64])
-		copy(cPub[:], sk[64:96])
-		copy(pkBytes[0:32], sk[32:64])
-		copy(pkBytes[32:64], sk[64:96])
-		pkLen = 64
 	}
 
 	tPub, mPub := faestDeriveTM(&pSeed)
 	wFull := &ws.wFull
 	copy(wFull[0:p.kBytes], sk[0:p.kBytes])
 	if !p.isEM2 {
-		var k2, cDummy [32]byte
+		var k2 [32]byte
 		mulOrtho256Body(&k2, &tPub, &k32)
-		dispatchExtractWitness256(&cDummy, (*[288]byte)(wFull[p.kBytes:p.lBytes]), &mPub, &k32, &k2, &roundConstantsP1)
+		dispatchExtractWitness256(&cPub, (*[288]byte)(wFull[p.kBytes:p.lBytes]), &mPub, &k32, &k2, &roundConstantsP1)
 		clear(k2[:])
-		clear(cDummy[:])
 		runtime.KeepAlive(&k2)
-		runtime.KeepAlive(&cDummy)
 	} else {
-		var k2, cDummy [32]byte
+		var k2 [32]byte
 		orthoSigma256Body(&k2, &k32)
-		ExtractWitnessEM2_256(&cDummy, (*[576]byte)(wFull[p.kBytes:p.lBytes]), &mPub, &k32, &k2)
+		ExtractWitnessEM2_256(&cPub, (*[576]byte)(wFull[p.kBytes:p.lBytes]), &mPub, &k32, &k2)
 		clear(k2[:])
-		clear(cDummy[:])
 		runtime.KeepAlive(&k2)
-		runtime.KeepAlive(&cDummy)
 	}
+	pkLen := p.kBytes + 32
+	copy(pkBytes[0:p.kBytes], sk[p.kBytes:2*p.kBytes])
+	copy(pkBytes[p.kBytes:pkLen], cPub[:])
 
-	// Derive salt (32 B) and tau tree root seeds
-	seedCtxLen := len(sk) + p.lambda + len(msg)
+	// Derive salt (32 B) and tau tree root seeds from canonical (K || PK.seed || C)
+	skPrefixLen := 2 * p.kBytes
+	canonSKLen := skPrefixLen + 32
+	seedCtxLen := canonSKLen + p.lambda + len(msg)
 	var seedCtx []byte
 	heapSeedCtx := false
 	if seedCtxLen <= len(ws.seedCtxStack) {
@@ -3406,11 +3398,12 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		seedCtx = make([]byte, seedCtxLen)
 		heapSeedCtx = true
 	}
-	copy(seedCtx[0:len(sk)], sk)
+	copy(seedCtx[0:skPrefixLen], sk[0:skPrefixLen])
+	copy(seedCtx[skPrefixLen:canonSKLen], cPub[:])
 	if optRand != nil {
-		copy(seedCtx[len(sk):len(sk)+p.lambda], optRand[0:p.lambda])
+		copy(seedCtx[canonSKLen:canonSKLen+p.lambda], optRand[0:p.lambda])
 	}
-	copy(seedCtx[len(sk)+p.lambda:], msg)
+	copy(seedCtx[canonSKLen+p.lambda:], msg)
 
 	rootBuf := &ws.rootBuf
 	kdfExpandBody(seedCtx, []byte("FAEST-AREION-ROOT"), rootBuf[0:32+p.tau*p.lambda])
