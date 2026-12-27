@@ -1,10 +1,10 @@
 package areionpq
 
 const (
-	Version      = "0.2.4"
+	Version      = "0.3.0"
 	VersionMajor = 0
-	VersionMinor = 2
-	VersionPatch = 4
+	VersionMinor = 3
+	VersionPatch = 0
 
 	// Finite-field & witness sizes
 	BlockSize          = 16

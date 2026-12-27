@@ -23,7 +23,7 @@ var raceEnabled = func() bool {
 }()
 
 func TestVersionAndConstants(t *testing.T) {
-	if Version != "0.2.4" || VersionMajor != 0 || VersionMinor != 2 || VersionPatch != 4 {
+	if Version != "0.3.0" || VersionMajor != 0 || VersionMinor != 3 || VersionPatch != 0 {
 		t.Fatalf("unexpected version %s (%d.%d.%d)", Version, VersionMajor, VersionMinor, VersionPatch)
 	}
 	if BlockSize != 16 || State256Size != 32 || State512Size != 64 {
