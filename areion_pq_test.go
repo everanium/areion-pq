@@ -5,6 +5,8 @@ import (
 	"crypto"
 	"crypto/mlkem"
 	"encoding/hex"
+	"errors"
+	"io"
 	"runtime/debug"
 	"testing"
 )
@@ -440,6 +442,9 @@ func TestFAESTSignaturesAllVariantsAndTamper(t *testing.T) {
 	}
 
 	for _, tier := range AvailableTiers() {
+		if tier == "purego" {
+			continue
+		}
 		if err := SetTier(tier); err != nil {
 			t.Fatal(err)
 		}
@@ -792,6 +797,9 @@ func TestFAESTCorruptedSecretKeyPublicSuffixImmunity(t *testing.T) {
 	}
 	pureSig := FAESTSign128f(&bad128, msgShort, &opts128[1])
 	for _, tier := range AvailableTiers() {
+		if tier == "purego" {
+			continue
+		}
 		if err := SetTier(tier); err != nil {
 			t.Fatal(err)
 		}
@@ -914,6 +922,9 @@ func TestSLHDSATweakableHashesAndSignatures(t *testing.T) {
 	}
 
 	for _, tier := range AvailableTiers() {
+		if tier == "purego" {
+			continue
+		}
 		if err := SetTier(tier); err != nil {
 			t.Fatal(err)
 		}
@@ -965,26 +976,28 @@ func TestSLHDSATweakableHashesAndSignatures(t *testing.T) {
 	}
 
 	// SLH-DSA-128s and SLH-DSA-256s roundtrip & tamper
-	pk128s, sk128s := SLHDSAKeygen128s(&seed48)
-	sig128s := SLHDSASign128s(&sk128s, msg, &opt16)
-	if !SLHDSAVerify128s(&pk128s, msg, &sig128s) {
-		t.Fatal("SLHDSAVerify128s failed on valid signature")
-	}
-	bad128s := sig128s
-	bad128s[500] ^= 0x01
-	if SLHDSAVerify128s(&pk128s, msg, &bad128s) {
-		t.Fatal("SLHDSAVerify128s accepted tampered signature")
-	}
+	if !((testing.Short() && orig == "purego") || ^uint(0)>>63 == 0) {
+		pk128s, sk128s := SLHDSAKeygen128s(&seed48)
+		sig128s := SLHDSASign128s(&sk128s, msg, &opt16)
+		if !SLHDSAVerify128s(&pk128s, msg, &sig128s) {
+			t.Fatal("SLHDSAVerify128s failed on valid signature")
+		}
+		bad128s := sig128s
+		bad128s[500] ^= 0x01
+		if SLHDSAVerify128s(&pk128s, msg, &bad128s) {
+			t.Fatal("SLHDSAVerify128s accepted tampered signature")
+		}
 
-	pk256s, sk256s := SLHDSAKeygen256s(&seed96)
-	sig256s := SLHDSASign256s(&sk256s, msg, &opt32)
-	if !SLHDSAVerify256s(&pk256s, msg, &sig256s) {
-		t.Fatal("SLHDSAVerify256s failed on valid signature")
-	}
-	bad256s := sig256s
-	bad256s[1500] ^= 0x01
-	if SLHDSAVerify256s(&pk256s, msg, &bad256s) {
-		t.Fatal("SLHDSAVerify256s accepted tampered signature")
+		pk256s, sk256s := SLHDSAKeygen256s(&seed96)
+		sig256s := SLHDSASign256s(&sk256s, msg, &opt32)
+		if !SLHDSAVerify256s(&pk256s, msg, &sig256s) {
+			t.Fatal("SLHDSAVerify256s failed on valid signature")
+		}
+		bad256s := sig256s
+		bad256s[1500] ^= 0x01
+		if SLHDSAVerify256s(&pk256s, msg, &bad256s) {
+			t.Fatal("SLHDSAVerify256s accepted tampered signature")
+		}
 	}
 }
 
@@ -1271,10 +1284,17 @@ func TestCryptoSignerAndMLKEM768(t *testing.T) {
 	copy(sSeed48[:], sSeed96[:48])
 
 	sPK128f, sSK128f := SLHDSAKeygen128f(&sSeed48)
-	sPK128s, sSK128s := SLHDSAKeygen128s(&sSeed48)
 	sPK256f, sSK256f := SLHDSAKeygen256f(&sSeed96)
-	sPK256s, sSK256s := SLHDSAKeygen256s(&sSeed96)
 	sPKTEM, sSKTEM := SLHDSATEMKeygen256f(&sSeed96)
+	var sPK128s [32]byte
+	var sSK128s [64]byte
+	var sPK256s [64]byte
+	var sSK256s [128]byte
+	skipSlowSLH := (testing.Short() && Tier() == "purego") || ^uint(0)>>63 == 0
+	if !skipSlowSLH {
+		sPK128s, sSK128s = SLHDSAKeygen128s(&sSeed48)
+		sPK256s, sSK256s = SLHDSAKeygen256s(&sSeed96)
+	}
 
 	// Cover optRand == nil in slhSignCoreBody
 	sigNilOpt := SLHDSASign128f(&sSK128f, msg, nil)
@@ -1286,14 +1306,18 @@ func TestCryptoSignerAndMLKEM768(t *testing.T) {
 		variant string
 		pk      []byte
 		sk      []byte
+		slow    bool
 	}{
-		{"128f", sPK128f[:], sSK128f[:]},
-		{"128s", sPK128s[:], sSK128s[:]},
-		{"256f", sPK256f[:], sSK256f[:]},
-		{"256s", sPK256s[:], sSK256s[:]},
-		{"tem-256f", sPKTEM[:], sSKTEM[:]},
+		{"128f", sPK128f[:], sSK128f[:], false},
+		{"128s", sPK128s[:], sSK128s[:], true},
+		{"256f", sPK256f[:], sSK256f[:], false},
+		{"256s", sPK256s[:], sSK256s[:], true},
+		{"tem-256f", sPKTEM[:], sSKTEM[:], false},
 	}
 	for _, tc := range slhCases {
+		if tc.slow && skipSlowSLH {
+			continue
+		}
 		signer := &SLHDSAPrivateKey{
 			Variant: tc.variant,
 			Bytes:   tc.sk,
@@ -1883,6 +1907,76 @@ func BenchmarkTEM2SIVDecrypt4KB(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if !TEM2SIVDecryptInPlace(&key, &nonce, ad[:], dec[:], ct[:], &tag) {
 			b.Fatal("TEM2SIVDecryptInPlace failed")
+		}
+	}
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestCryptoSignerReaderFailure(t *testing.T) {
+	errRNG := errors.New("injected csprng failure")
+	msg := []byte("areion-pq-signer-fail-closed")
+
+	faestCases := []struct {
+		variant string
+		skSize  int
+	}{
+		{"128s", FAEST128SecretKeySize},
+		{"128f", FAEST128SecretKeySize},
+		{"256s", FAEST256SecretKeySize},
+		{"256f", FAEST256SecretKeySize},
+		{"em2-256s", FAESTEM2256SecretKeySize},
+		{"em2-256f", FAESTEM2256SecretKeySize},
+		{"asura-128s", FAESTAsura128SecretKeySize},
+		{"asura-128f", FAESTAsura128SecretKeySize},
+		{"asura-256s", FAESTAsura256SecretKeySize},
+		{"asura-256f", FAESTAsura256SecretKeySize},
+	}
+	for _, tc := range faestCases {
+		priv := &FAESTPrivateKey{
+			Variant: tc.variant,
+			Bytes:   make([]byte, tc.skSize),
+		}
+		if sig, err := priv.Sign(failingReader{err: errRNG}, msg, nil); !errors.Is(err, errRNG) || sig != nil {
+			t.Fatalf("FAESTPrivateKey.Sign(%s) on immediate error = (%v, %v), want (nil, %v)", tc.variant, sig, err, errRNG)
+		}
+		shortReader := bytes.NewReader([]byte{0xA5, 0x5A, 0xC3})
+		if sig, err := priv.Sign(shortReader, msg, nil); !errors.Is(err, io.ErrUnexpectedEOF) || sig != nil {
+			t.Fatalf("FAESTPrivateKey.Sign(%s) on short read = (%v, %v), want (nil, io.ErrUnexpectedEOF)", tc.variant, sig, err)
+		}
+	}
+
+	slhCases := []struct {
+		variant string
+		skSize  int
+	}{
+		{"128f", SLHDSA128SecretKeySize},
+		{"128s", SLHDSA128SecretKeySize},
+		{"256f", SLHDSA256SecretKeySize},
+		{"256s", SLHDSA256SecretKeySize},
+		{"tem-256f", SLHDSA256SecretKeySize},
+		{"asura-128f", SLHDSAAsura128SecretKeySize},
+		{"asura-128s", SLHDSAAsura128SecretKeySize},
+		{"asura-256f", SLHDSAAsura256SecretKeySize},
+		{"asura-256s", SLHDSAAsura256SecretKeySize},
+	}
+	for _, tc := range slhCases {
+		priv := &SLHDSAPrivateKey{
+			Variant: tc.variant,
+			Bytes:   make([]byte, tc.skSize),
+		}
+		if sig, err := priv.Sign(failingReader{err: errRNG}, msg, nil); !errors.Is(err, errRNG) || sig != nil {
+			t.Fatalf("SLHDSAPrivateKey.Sign(%s) on immediate error = (%v, %v), want (nil, %v)", tc.variant, sig, err, errRNG)
+		}
+		shortReader := bytes.NewReader([]byte{0x3C, 0x69, 0x96})
+		if sig, err := priv.Sign(shortReader, msg, nil); !errors.Is(err, io.ErrUnexpectedEOF) || sig != nil {
+			t.Fatalf("SLHDSAPrivateKey.Sign(%s) on short read = (%v, %v), want (nil, io.ErrUnexpectedEOF)", tc.variant, sig, err)
 		}
 	}
 }

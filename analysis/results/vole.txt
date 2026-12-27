@@ -1,5 +1,5 @@
 $ python3 analysis/run.py vole
-=== Go Empirical VOLE / QuickSilver & TEM2-SIV Audit ===
+=== Go Empirical VOLE / QuickSilver, TEM2-SIV & ASURA-SIV Audit ===
 GF(2^128) field axioms (comm/assoc/dist/Frob):    10000 / 10000 PASS
 GF(2^256) field axioms (comm/assoc/dist/Frob):    10000 / 10000 PASS
 Orthomorphism difference non-degeneracy:          10000 / 10000 PASS
@@ -10,3 +10,6 @@ QuickSilver GF(2^256) 1-bit corruption rejection: 200 / 200 (100.0%)
 TEM2-SIV tag avalanche (meanHW / minHW / maxHW):  0.49992 / 0.49714 / 0.50295 (maxChi2=304.50)
 TEM2-SIV 1-bit ciphertext forgery rejections:     1600 / 1600 (zeroized: 1600 / 1600)
 TEM2-SIV 1-bit tag forgery rejections:            256 / 256 (100.0%)
+ASURA-SIV tag avalanche (meanHW / minHW / maxHW): 0.50003 / 0.49669 / 0.50237 (maxChi2=300.50)
+ASURA-SIV 1-bit ciphertext forgery rejections:    1600 / 1600 (zeroized: 1600 / 1600)
+ASURA-SIV 1-bit tag forgery rejections:           256 / 256 (100.0%)

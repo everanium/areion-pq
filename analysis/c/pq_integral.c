@@ -52,7 +52,76 @@ static const uint8_t RC2_BYTES[15][16] = {
     {0x06, 0x77, 0x3f, 0x36, 0x62, 0xaa, 0xd3, 0x4e, 0xa6, 0x6a, 0xc1, 0x56, 0x9f, 0x44, 0x1a, 0x40},
 };
 
-static __m128i rc1[15], rc2[15];
+static const uint8_t ASURA_RC_BYTES[13][16] = {
+    {0x9d, 0x7b, 0x81, 0x75, 0xf0, 0xfe, 0xc5, 0xb2, 0x0a, 0xc0, 0x20, 0xe6, 0x4c, 0x70, 0x84, 0x06},
+    {0x8b, 0x66, 0x1b, 0x4b, 0x6a, 0x99, 0x2f, 0x5c, 0xb8, 0x21, 0x0c, 0x8a, 0xf8, 0x98, 0xb4, 0x98},
+    {0x34, 0x02, 0x09, 0xc9, 0x21, 0x2f, 0x71, 0x55, 0x11, 0xdc, 0x94, 0xe4, 0x3b, 0x4b, 0x8f, 0x9d},
+    {0xb7, 0x6b, 0x00, 0x4f, 0x5b, 0x7b, 0xd2, 0xd6, 0x0e, 0x6b, 0x82, 0xe3, 0x16, 0x4f, 0x86, 0x53},
+    {0xcb, 0xb0, 0x24, 0x6b, 0xba, 0x99, 0x83, 0x3b, 0xb2, 0x72, 0xb4, 0x77, 0x33, 0x44, 0x92, 0xeb},
+    {0x7e, 0xcd, 0x36, 0x9d, 0xe3, 0xa5, 0xb2, 0xa2, 0x42, 0x0c, 0x39, 0x89, 0xe7, 0x45, 0x0f, 0x29},
+    {0x6c, 0xc2, 0x15, 0x41, 0x5e, 0x84, 0x8f, 0x79, 0x7b, 0x86, 0xbc, 0x92, 0x24, 0x53, 0x8b, 0x21},
+    {0x29, 0xca, 0xa7, 0x6a, 0x9f, 0x65, 0xb6, 0x67, 0x70, 0x77, 0x5a, 0x9b, 0xd8, 0xd8, 0x8b, 0x7c},
+    {0x4d, 0x0d, 0x63, 0x5f, 0x2b, 0x2f, 0x7f, 0xc9, 0x98, 0x48, 0x7f, 0x34, 0x29, 0x9a, 0x75, 0x7f},
+    {0x86, 0x30, 0x84, 0x6b, 0xbb, 0x30, 0x3b, 0x84, 0xca, 0x18, 0x79, 0x58, 0x54, 0x22, 0x6d, 0x36},
+    {0x82, 0x07, 0xbd, 0x47, 0x9e, 0x9d, 0x0b, 0xd9, 0x2f, 0x98, 0x38, 0x99, 0xc6, 0x92, 0x8b, 0x62},
+    {0x3c, 0xdf, 0x87, 0x4b, 0x6a, 0x9e, 0xb5, 0x39, 0x46, 0xfa, 0x51, 0x16, 0xfa, 0x79, 0x23, 0x5c},
+    {0xd6, 0x75, 0xa2, 0x2c, 0xb5, 0x28, 0xe7, 0xf2, 0xe4, 0xe9, 0x73, 0x6f, 0x88, 0x54, 0xb2, 0x58},
+};
+
+static const uint8_t ASURA_KAPPA_PERM[32] = {
+    11, 28, 1, 2, 31, 0, 21, 22, 3, 20, 9, 10, 23, 8, 29, 30,
+    27, 12, 17, 18, 15, 16, 5, 6, 19, 4, 25, 26, 7, 24, 13, 14,
+};
+
+static __m128i rc1[15], rc2[15], asura_rc[13];
+
+static inline void asura_kappa_step(uint8_t k[32]) {
+    uint8_t next[32];
+    for (int i = 0; i < 32; i++) {
+        uint8_t b = k[ASURA_KAPPA_PERM[i]];
+        next[i] = (uint8_t)((b << 1) ^ (((b >> 7) & 1) * 0x1b));
+    }
+    memcpy(k, next, 32);
+}
+
+static inline void slh_fasura256_subrounds(const uint8_t pk_seed[32], const uint8_t twk16[16], const uint8_t m1[32], uint8_t out[32], int subrounds) {
+    uint8_t k[32];
+    memcpy(k, pk_seed, 32);
+    __m128i t = _mm_loadu_si128((const __m128i *)twk16);
+    __m128i m0 = _mm_loadu_si128((const __m128i *)(m1 + 0));
+    __m128i m1v = _mm_loadu_si128((const __m128i *)(m1 + 16));
+    __m128i x0 = m0, x1 = m1v;
+    __m128i zero = _mm_setzero_si128();
+    __m128i deint = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+
+    for (int sr = 0; sr < subrounds; sr++) {
+        __m128i rtk0 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)(k + 0)), t), asura_rc[sr]);
+        __m128i rtk1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(k + 16)), t);
+        x0 = _mm_xor_si128(x0, rtk0);
+        x1 = _mm_xor_si128(x1, rtk1);
+        if ((sr & 1) == 0) {
+            x0 = _mm_aesdec_si128(x0, zero);
+            x1 = _mm_aesdec_si128(x1, zero);
+        } else {
+            x0 = _mm_aesenc_si128(x0, zero);
+            x1 = _mm_aesdec_si128(x1, zero);
+            if (sr < 11) {
+                __m128i d0 = _mm_shuffle_epi8(x0, deint);
+                __m128i d1 = _mm_shuffle_epi8(x1, deint);
+                x0 = _mm_unpacklo_epi64(d0, d1);
+                x1 = _mm_unpackhi_epi64(d0, d1);
+            }
+        }
+        t = _mm_aesenc_si128(t, zero);
+        asura_kappa_step(k);
+    }
+    __m128i rtk0 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)(k + 0)), t), asura_rc[subrounds]);
+    __m128i rtk1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(k + 16)), t);
+    x0 = _mm_xor_si128(_mm_xor_si128(x0, rtk0), m0);
+    x1 = _mm_xor_si128(_mm_xor_si128(x1, rtk1), m1v);
+    _mm_storeu_si128((__m128i *)(out + 0), x0);
+    _mm_storeu_si128((__m128i *)(out + 16), x1);
+}
 
 static inline void round256(__m128i *x0, __m128i *x1, int r, const __m128i *rc) {
     if ((r & 1) == 0) {
@@ -187,15 +256,16 @@ static void run_slh_lambda_integrals(int max_order) {
         uint64_t total = 1ULL << (8 * order);
         printf("--- Order %d (%llu texts, active diagonal bytes in ADRS / M1) ---\n",
                order, (unsigned long long)total);
-        printf("Round  SLHF128 (bal/16)  SLHF256 (bal/32)  SLHFTEM256 (bal/32)\n");
-        printf("-----  ----------------  ----------------  -------------------\n");
+        printf("Round  SLHF128 (bal/16)  SLHF256 (bal/32)  SLHFTEM256 (bal/32)  SLHFAsura256 (bal/32, sr)\n");
+        printf("-----  ----------------  ----------------  -------------------  -------------------------\n");
 
-        int rounds_list[] = {1, 2, 3, 4, 5, 6, 8, 10, 15};
+        int rounds_list[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 15};
         int n_r = (int)(sizeof(rounds_list) / sizeof(rounds_list[0]));
         for (int idx = 0; idx < n_r; idx++) {
             int r = rounds_list[idx];
             uint8_t acc_f256[32] = {0};
             uint8_t acc_ftem[32] = {0};
+            uint8_t acc_fasura[32] = {0};
 
             for (uint64_t v = 0; v < total; v++) {
                 uint8_t blk[64];
@@ -218,20 +288,42 @@ static void run_slh_lambda_integrals(int max_order) {
                     slh_ftem256_rounds(kpub, a_in, m1, out_tem, r);
                     for (int i = 0; i < 32; i++) acc_ftem[i] ^= out_tem[i];
                 }
+
+                if (r <= 12) {
+                    /* Active bytes placed in distinct InvShiftRows columns of M1 (bytes 0, 4: row 0 cols 0, 1)
+                     * so sub-rounds 1..3 (1.5 ASURA rounds) maintain exact 32/32 zero-sum integral balance
+                     * before full dissolution at sr = 4..12. */
+                    uint8_t m_in[32];
+                    memcpy(m_in, m1, 32);
+                    for (int t = 0; t < order; t++) {
+                        m_in[(4 * t) % 16] = (uint8_t)(v >> (8 * t));
+                    }
+                    uint8_t out_asura[32];
+                    slh_fasura256_subrounds(kpub, adrs + 16, m_in, out_asura, r);
+                    for (int i = 0; i < 32; i++) acc_fasura[i] ^= out_asura[i];
+                }
             }
             int z128 = count_zero_bytes(acc_f256, 16);
             int z256 = count_zero_bytes(acc_f256, 32);
+            int zasura = (r <= 12) ? count_zero_bytes(acc_fasura, 32) : -1;
             if (r <= 10) {
                 int ztem = count_zero_bytes(acc_ftem, 32);
-                printf("r=%2d        %2d / 16           %2d / 32              %2d / 32\n",
-                       r, z128, z256, ztem);
+                printf("r=%2d        %2d / 16           %2d / 32              %2d / 32                %2d / 32\n",
+                       r, z128, z256, ztem, zasura);
                 if ((r <= 2 && ztem != 32) || (r == 3 && ztem < 16)) {
                     fprintf(stderr, "SLHFTEM256 integral balance failed at r=%d\n", r);
                     exit(1);
                 }
+            } else if (r <= 12) {
+                printf("r=%2d        %2d / 16           %2d / 32                  -                  %2d / 32\n",
+                       r, z128, z256, zasura);
             } else {
-                printf("r=%2d        %2d / 16           %2d / 32                  -\n",
+                printf("r=%2d        %2d / 16           %2d / 32                  -                      -\n",
                        r, z128, z256);
+            }
+            if (r <= 3 && zasura != 32) {
+                fprintf(stderr, "SLHFAsura256 integral balance failed at sr=%d (got %d/32)\n", r, zasura);
+                exit(1);
             }
             if ((r <= 4 && (z128 != 16 || z256 != 32)) || (r == 5 && z256 < 8)) {
                 fprintf(stderr, "DM512 integral balance failed at r=%d\n", r);
@@ -319,6 +411,9 @@ int main(int argc, char **argv) {
     for (int r = 0; r < 15; r++) {
         rc1[r] = _mm_loadu_si128((const __m128i *)RC1_BYTES[r]);
         rc2[r] = _mm_loadu_si128((const __m128i *)RC2_BYTES[r]);
+    }
+    for (int r = 0; r < 13; r++) {
+        asura_rc[r] = _mm_loadu_si128((const __m128i *)ASURA_RC_BYTES[r]);
     }
     run_slh_lambda_integrals(quick ? 1 : 2);
     run_quicksilver_pclmul_check(quick);

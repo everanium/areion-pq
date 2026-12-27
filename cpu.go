@@ -269,17 +269,35 @@ func SelfTest() error {
 		return errors.New("areionpq: SelfTest VerifyWitnessEM2_256 failed")
 	}
 
-	// 4. TEM2-SIV roundtrip check
+	var cAsura [32]byte
+	var wAsura [352]byte
+	var tAsura [16]byte
+	for i := range tAsura {
+		tAsura[i] = byte(0xc0 + i)
+	}
+	defer Zeroize(tAsura[:])
+	ExtractWitnessAsura256(&cAsura, &wAsura, &m, &k1, &tAsura)
+	defer Zeroize(wAsura[:])
+	if !VerifyWitnessAsura256(&m, &cAsura, &k1, &tAsura, &wAsura) {
+		return errors.New("areionpq: SelfTest VerifyWitnessAsura256 failed")
+	}
+
+	// 4. TEM2-SIV and ASURA-SIV roundtrip checks
 	var sivKey [128]byte
+	var asuraSIVKey [64]byte
 	var sivNonce [32]byte
 	for i := range sivKey {
 		sivKey[i] = byte(i)
+	}
+	for i := range asuraSIVKey {
+		asuraSIVKey[i] = byte(0x30 + i)
 	}
 	for i := range sivNonce {
 		sivNonce[i] = byte(0xa0 + i)
 	}
 	defer func() {
 		Zeroize(sivKey[:])
+		Zeroize(asuraSIVKey[:])
 		Zeroize(sivNonce[:])
 	}()
 	ad := []byte("areion-pq-selftest-ad")
@@ -290,6 +308,13 @@ func SelfTest() error {
 		return errors.New("areionpq: SelfTest TEM2SIV roundtrip mismatch")
 	}
 	Zeroize(dec)
+
+	asuraCT, asuraTag := AsuraSIVEncrypt(&asuraSIVKey, &sivNonce, ad, pt)
+	asuraDec, ok := AsuraSIVDecrypt(&asuraSIVKey, &sivNonce, ad, asuraCT, &asuraTag)
+	if !ok || string(asuraDec) != string(pt) {
+		return errors.New("areionpq: SelfTest AsuraSIV roundtrip mismatch")
+	}
+	Zeroize(asuraDec)
 
 	return nil
 }

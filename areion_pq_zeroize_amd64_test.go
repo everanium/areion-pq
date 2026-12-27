@@ -195,9 +195,34 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		}
 	}
 
+	runExtractAsura := func(name string, fn func(*[32]byte, *[352]byte, *[32]byte, *[32]byte, *[16]byte)) {
+		c := new([32]byte)
+		w := new([352]byte)
+		m := new([32]byte)
+		key := new([32]byte)
+		tweak := new([16]byte)
+		for i := 0; i < 32; i++ {
+			m[i] = byte(0x1D + i*3)
+			key[i] = byte(0x5B + i*5)
+		}
+		for i := 0; i < 16; i++ {
+			tweak[i] = byte(0x97 + i*7)
+		}
+		if written := captureAreionFrameAndRegResidue(func() {
+			fn(c, w, m, key, tweak)
+		}, res); written == 0 {
+			t.Fatalf("[%s] %s: probe missed stack window", tier, name)
+		}
+		targets := bytesToNonZeroWords(m[:], key[:], tweak[:], c[:], w[:])
+		if word, off, found := scanForAreionWords(res, targets); found {
+			t.Fatalf("[%s] %s leaked word %#016x at offset %d", tier, name, word, off)
+		}
+	}
+
 	switch tier {
 	case "aesni":
 		runExtract("areion256ExtractWitnessAsm", areion256ExtractWitnessAsm)
+		runExtractAsura("asura256ExtractWitnessAsm", asura256ExtractWitnessAsm)
 		if hasPCLMULQDQ {
 			runGF128Mul("gf128MulPCLMULAsm", gf128MulPCLMULAsm)
 			runPolyMAC("gf128PolyMACPCLMULAsm", gf128PolyMACPCLMULAsm)
@@ -205,6 +230,7 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		runVOLEXor("voleXorRowSSE2Asm", voleXorRowSSE2Asm)
 	case "vex":
 		runExtract("areion256ExtractWitnessVexAsm", areion256ExtractWitnessVexAsm)
+		runExtractAsura("asura256ExtractWitnessVexAsm", asura256ExtractWitnessVexAsm)
 		if hasVPCLMULQDQ {
 			runGF128Mul("gf128MulVPCLMULAsm", gf128MulVPCLMULAsm)
 			runPolyMAC("gf128PolyMACVPCLMULAsm", gf128PolyMACVPCLMULAsm)
@@ -212,6 +238,7 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		runVOLEXor("voleXorRowSSE2Asm", voleXorRowSSE2Asm)
 	case "vaesavx2":
 		runExtract("areion256ExtractWitnessVexAsm", areion256ExtractWitnessVexAsm)
+		runExtractAsura("asura256ExtractWitnessVexAsm", asura256ExtractWitnessVexAsm)
 		if hasVPCLMULQDQ {
 			runGF128Mul("gf128MulVPCLMULAsm", gf128MulVPCLMULAsm)
 			runPolyMAC("gf128PolyMACVPCLMULAsm", gf128PolyMACVPCLMULAsm)
@@ -221,6 +248,7 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		}
 	case "avx512":
 		runExtract("areion256ExtractWitnessVexAsm", areion256ExtractWitnessVexAsm)
+		runExtractAsura("asura256ExtractWitnessVexAsm", asura256ExtractWitnessVexAsm)
 		if hasVPCLMULQDQ {
 			runGF128Mul("gf128MulVPCLMULAsm", gf128MulVPCLMULAsm)
 			runPolyMAC("gf128PolyMACVPCLMULAsm", gf128PolyMACVPCLMULAsm)

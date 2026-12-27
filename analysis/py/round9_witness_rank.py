@@ -658,7 +658,289 @@ def verify_areion_em2_256_free_rounds() -> None:
     assert rank_K1_W12 == 4864
 
 
+ASURA_RC = [
+    [0x9D, 0x7B, 0x81, 0x75, 0xF0, 0xFE, 0xC5, 0xB2, 0x0A, 0xC0, 0x20, 0xE6, 0x4C, 0x70, 0x84, 0x06],
+    [0x8B, 0x66, 0x1B, 0x4B, 0x6A, 0x99, 0x2F, 0x5C, 0xB8, 0x21, 0x0C, 0x8A, 0xF8, 0x98, 0xB4, 0x98],
+    [0x34, 0x02, 0x09, 0xC9, 0x21, 0x2F, 0x71, 0x55, 0x11, 0xDC, 0x94, 0xE4, 0x3B, 0x4B, 0x8F, 0x9D],
+    [0xB7, 0x6B, 0x00, 0x4F, 0x5B, 0x7B, 0xD2, 0xD6, 0x0E, 0x6B, 0x82, 0xE3, 0x16, 0x4F, 0x86, 0x53],
+    [0xCB, 0xB0, 0x24, 0x6B, 0xBA, 0x99, 0x83, 0x3B, 0xB2, 0x72, 0xB4, 0x77, 0x33, 0x44, 0x92, 0xEB],
+    [0x7E, 0xCD, 0x36, 0x9D, 0xE3, 0xA5, 0xB2, 0xA2, 0x42, 0x0C, 0x39, 0x89, 0xE7, 0x45, 0x0F, 0x29],
+    [0x6C, 0xC2, 0x15, 0x41, 0x5E, 0x84, 0x8F, 0x79, 0x7B, 0x86, 0xBC, 0x92, 0x24, 0x53, 0x8B, 0x21],
+    [0x29, 0xCA, 0xA7, 0x6A, 0x9F, 0x65, 0xB6, 0x67, 0x70, 0x77, 0x5A, 0x9B, 0xD8, 0xD8, 0x8B, 0x7C],
+    [0x4D, 0x0D, 0x63, 0x5F, 0x2B, 0x2F, 0x7F, 0xC9, 0x98, 0x48, 0x7F, 0x34, 0x29, 0x9A, 0x75, 0x7F],
+    [0x86, 0x30, 0x84, 0x6B, 0xBB, 0x30, 0x3B, 0x84, 0xCA, 0x18, 0x79, 0x58, 0x54, 0x22, 0x6D, 0x36],
+    [0x82, 0x07, 0xBD, 0x47, 0x9E, 0x9D, 0x0B, 0xD9, 0x2F, 0x98, 0x38, 0x99, 0xC6, 0x92, 0x8B, 0x62],
+    [0x3C, 0xDF, 0x87, 0x4B, 0x6A, 0x9E, 0xB5, 0x39, 0x46, 0xFA, 0x51, 0x16, 0xFA, 0x79, 0x23, 0x5C],
+    [0xD6, 0x75, 0xA2, 0x2C, 0xB5, 0x28, 0xE7, 0xF2, 0xE4, 0xE9, 0x73, 0x6F, 0x88, 0x54, 0xB2, 0x58],
+]
+
+ASURA_KAPPA_PERM = [
+    11, 28, 1, 2, 31, 0, 21, 22, 3, 20, 9, 10, 23, 8, 29, 30,
+    27, 12, 17, 18, 15, 16, 5, 6, 19, 4, 25, 26, 7, 24, 13, 14,
+]
+
+INV_SBOX = [0] * 256
+for _x, _s in enumerate(SBOX):
+    INV_SBOX[_s] = _x
+
+
+def concrete_isr(b: list[int]) -> list[int]:
+    out = [0] * 16
+    for i in range(16):
+        out[(i + 4 * (i % 4)) % 16] = b[i]
+    return out
+
+
+def concrete_imc(b: list[int]) -> list[int]:
+    out = [0] * 16
+    for c in range(4):
+        col = b[4 * c : 4 * c + 4]
+        for r in range(4):
+            out[4 * c + r] = (
+                gf256_mul(col[0], [14, 11, 13, 9][(0 - r) % 4])
+                ^ gf256_mul(col[1], [14, 11, 13, 9][(1 - r) % 4])
+                ^ gf256_mul(col[2], [14, 11, 13, 9][(2 - r) % 4])
+                ^ gf256_mul(col[3], [14, 11, 13, 9][(3 - r) % 4])
+            )
+    return out
+
+
+def sym_asura_kappa(k_bytes: list[list[int]]) -> list[list[int]]:
+    return [sym_xtime_byte(k_bytes[ASURA_KAPPA_PERM[i]]) for i in range(32)]
+
+
+def sym_asura_inv_perm256(x0: list[list[int]], x1: list[list[int]]) -> tuple[list[list[int]], list[list[int]]]:
+    p0 = [[0] * 8 for _ in range(16)]
+    p1 = [[0] * 8 for _ in range(16)]
+    for i in range(8):
+        p0[2 * i] = x0[i]
+        p0[2 * i + 1] = x1[i]
+        p1[2 * i] = x0[8 + i]
+        p1[2 * i + 1] = x1[8 + i]
+    return p0, p1
+
+
+def verify_asura256_free_subround() -> None:
+    """Verify the 352-byte Free-Sub-Round Theorem for ASURA-256 (12 sub-rounds, 384 S-boxes)."""
+    # Variable layout (in bits):
+    #   [0 .. 256):       K (32 B = 256 bits)
+    #   [256 .. 3072):    w[0..351] (352 B = 2816 bits, sub-rounds 0..10)
+    #   [3072 .. 3328):   M (32 B = 256 bits)
+    #   [3328 .. 3584):   C (32 B = 256 bits)
+    #   bit 3584:         constant 1
+    OFF_K = 0
+    OFF_W = 256
+    OFF_M = 256 + 2816
+    OFF_C = OFF_M + 256
+    CONST_BIT = OFF_C + 256
+
+    K_cur = sym_var_bytes(OFF_K, 32)
+    W = sym_var_bytes(OFF_W, 352)
+    M = sym_var_bytes(OFF_M, 32)
+    C = sym_var_bytes(OFF_C, 32)
+
+    # Concrete public tweak schedule (fixed representative tweak; affine constant terms do not alter Jacobian)
+    t_cur = [0x10 + i for i in range(16)]
+    pub_tk0 = []
+    pub_tk1 = []
+    for s in range(13):
+        if s > 0:
+            t_cur = concrete_mc(concrete_sr([SBOX[v] for v in t_cur]))
+        pub_tk0.append(sym_const_bytes([t_cur[j] ^ ASURA_RC[s][j] for j in range(16)], CONST_BIT))
+        pub_tk1.append(sym_const_bytes(t_cur[:], CONST_BIT))
+
+    x0 = M[0:16]
+    x1 = M[16:32]
+
+    all_X = []
+    all_Y = []
+    witness_determined_wires = []
+
+    for r in range(6):
+        # Even sub-round 2r: F_gamma(u0)->y0, F_gamma(u1)->y1
+        u0 = sym_xor_bytes(x0, sym_xor_bytes(K_cur[0:16], pub_tk0[2 * r]))
+        u1 = sym_xor_bytes(x1, sym_xor_bytes(K_cur[16:32], pub_tk1[2 * r]))
+        y0 = W[64 * r : 64 * r + 16]
+        y1 = W[64 * r + 16 : 64 * r + 32]
+
+        z0 = sym_shift_rows(sym_mix_columns(y0))
+        z1 = sym_shift_rows(sym_mix_columns(y1))
+        inv_u0 = sym_affine_inv_block(u0, CONST_BIT)
+        inv_u1 = sym_affine_inv_block(u1, CONST_BIT)
+
+        all_X.extend(z0 + z1)
+        all_Y.extend(inv_u0 + inv_u1)
+        witness_determined_wires.extend(z0 + z1)
+
+        K_cur = sym_asura_kappa(K_cur)
+
+        # Odd sub-round 2r+1: F_delta(v0)->p0, F_gamma(v1)->p1
+        v0 = sym_xor_bytes(y0, sym_xor_bytes(K_cur[0:16], pub_tk0[2 * r + 1]))
+        v1 = sym_xor_bytes(y1, sym_xor_bytes(K_cur[16:32], pub_tk1[2 * r + 1]))
+        K_cur = sym_asura_kappa(K_cur)
+
+        if r < 5:
+            x0 = W[64 * r + 32 : 64 * r + 48]
+            x1 = W[64 * r + 48 : 64 * r + 64]
+            p0, p1 = sym_asura_inv_perm256(x0, x1)
+        else:
+            p0 = sym_xor_bytes(C[0:16], sym_xor_bytes(K_cur[0:16], pub_tk0[12]))
+            p1 = sym_xor_bytes(C[16:32], sym_xor_bytes(K_cur[16:32], pub_tk1[12]))
+
+        s0 = sym_inv_shift_rows(sym_inv_mix_columns(p0))
+        inv_s0 = sym_affine_inv_block(s0, CONST_BIT)
+        z1_odd = sym_shift_rows(sym_mix_columns(p1))
+        inv_v1 = sym_affine_inv_block(v1, CONST_BIT)
+
+        all_X.extend(v0 + z1_odd)
+        all_Y.extend(inv_s0 + inv_v1)
+        if r < 5:
+            witness_determined_wires.extend(inv_s0 + z1_odd)
+
+    # 1. Jacobian rank of sub-rounds 0..10 witness-determined wires w.r.t. w[0..351] (2816 bits)
+    rank_W = gf2_rank(submatrix_rows(witness_determined_wires, OFF_W, 2816))
+
+    # 2. Full key + witness Jacobian rank across all 384 S-box gates w.r.t. (K, w[0..351]) (3072 bits)
+    rank_K_W = gf2_rank(submatrix_rows(all_X + all_Y, OFF_K, 256 + 2816))
+
+    # 3. Sub-round 11 free S-box boundary rank w.r.t. (w[320..351], C)
+    sr11_X = all_X[352:384]
+    sr11_Y = all_Y[352:384]
+    OFF_W10 = OFF_W + 320 * 8
+    rows_sr11_w10 = submatrix_rows(sr11_X + sr11_Y, OFF_W10, 256)
+    rows_sr11_c = submatrix_rows(sr11_X + sr11_Y, OFF_C, 256)
+    rank_sr11_c = gf2_rank(rows_sr11_c)
+    rank_sr11_joint = gf2_rank([(r1 << 256) | r2 for r1, r2 in zip(rows_sr11_w10, rows_sr11_c)])
+
+    # 4. rot5 128->256 key schedule audit across all 13 sub-rounds (FAEST-ASURA-128 & SLH-DSA-ASURA-128)
+    # Because ASURA's kappa permutation commutes with swapping the two 16-byte halves (i <-> i ^ 16),
+    # naive duplication K = k || k leaves K(s)[0:16] == K(s)[16:32] in all 13 sub-rounds (208/208
+    # byte collisions, diff rank 0/128). By contrast, rot5 (K_R[j] = K_L[(j+5)&15]) achieves full 128/128
+    # 32-byte sub-round key rank, full 128/128 consecutive-sub-round (1-round) branch rank on each half,
+    # and the exact transitive 16-cycle maximum cross-half difference rank (16 - gcd(5, 16)) * 8 = 120/128
+    # in all 13 sub-rounds with 0/208 colliding byte pairs.
+    k16_sym = sym_var_bytes(0, 16)
+    k32_dup = k16_sym[:] + k16_sym[:]
+    dup_collisions = 0
+    for _s in range(13):
+        dup_diff = sym_xor_bytes(k32_dup[0:16], k32_dup[16:32])
+        dup_collisions += sum(1 for j in range(16) if dup_diff[j] == [0] * 8)
+        k32_dup = sym_asura_kappa(k32_dup)
+
+    k32_rot5 = k16_sym[:] + [k16_sym[(j + 5) & 15] for j in range(16)]
+    min_full_rk_rank = 128
+    min_half_diff_rank = 128
+    max_half_diff_rank = 0
+    same_idx_collisions = 0
+    for _s in range(13):
+        min_full_rk_rank = min(min_full_rk_rank, gf2_rank(submatrix_rows(k32_rot5, 0, 128)))
+        half_diff = sym_xor_bytes(k32_rot5[0:16], k32_rot5[16:32])
+        r_diff = gf2_rank(submatrix_rows(half_diff, 0, 128))
+        min_half_diff_rank = min(min_half_diff_rank, r_diff)
+        max_half_diff_rank = max(max_half_diff_rank, r_diff)
+        for j in range(16):
+            if half_diff[j] == [0] * 8:
+                same_idx_collisions += 1
+        k32_rot5 = sym_asura_kappa(k32_rot5)
+
+    # Full key+witness Jacobian rank for 128-bit FAEST-ASURA-128 (K = k || rot5(k), 128 + 2816 = 2944 bits)
+    rows_256_kw = submatrix_rows(all_X + all_Y, OFF_K, 256 + 2816)
+    rows_128_kw = []
+    for row in rows_256_kw:
+        k_lo = row & ((1 << 128) - 1)
+        k_hi = (row >> 128) & ((1 << 128) - 1)
+        w_part = row >> 256
+        # Map k_hi byte j (bits 8*j..8*j+7) back to k_lo byte (j+5)&15
+        folded_k = k_lo
+        for j in range(16):
+            src_byte = (j + 5) & 15
+            bval = (k_hi >> (8 * j)) & 0xFF
+            folded_k ^= bval << (8 * src_byte)
+        rows_128_kw.append(folded_k | (w_part << 128))
+    rank_K128_W = gf2_rank(rows_128_kw)
+
+    # 5. Concrete trace cross-check on 200 random (M, K) instances
+    rng = random.Random(0xA502A256)
+    mismatches = 0
+    for _ in range(200):
+        m_val = [rng.randrange(256) for _ in range(32)]
+        k_val = [rng.randrange(256) for _ in range(32)]
+        k_run = k_val[:]
+        t_run = [0x10 + i for i in range(16)]
+
+        cx0 = m_val[0:16]
+        cx1 = m_val[16:32]
+        w_val = []
+        exp_X = []
+        exp_Y = []
+
+        for r in range(6):
+            u0_c = [cx0[j] ^ k_run[j] ^ t_run[j] ^ ASURA_RC[2 * r][j] for j in range(16)]
+            u1_c = [cx1[j] ^ k_run[16 + j] ^ t_run[j] for j in range(16)]
+            z0_c = [INV_SBOX[v] for v in u0_c]
+            z1_c = [INV_SBOX[v] for v in u1_c]
+            y0_c = concrete_imc(concrete_isr(z0_c))
+            y1_c = concrete_imc(concrete_isr(z1_c))
+            w_val.extend(y0_c + y1_c)
+            exp_X.extend(z0_c + z1_c)
+            exp_Y.extend([gf256_inv(v) for v in z0_c] + [gf256_inv(v) for v in z1_c])
+
+            t_run = concrete_mc(concrete_sr([SBOX[v] for v in t_run]))
+            k_run = [gf256_mul(k_run[ASURA_KAPPA_PERM[i]], 2) for i in range(32)]
+
+            v0_c = [y0_c[j] ^ k_run[j] ^ t_run[j] ^ ASURA_RC[2 * r + 1][j] for j in range(16)]
+            v1_c = [y1_c[j] ^ k_run[16 + j] ^ t_run[j] for j in range(16)]
+            p0_c = concrete_mc(concrete_sr([SBOX[v] for v in v0_c]))
+            z1_odd_c = [INV_SBOX[v] for v in v1_c]
+            p1_c = concrete_imc(concrete_isr(z1_odd_c))
+
+            exp_X.extend(v0_c + z1_odd_c)
+            exp_Y.extend([gf256_inv(v) for v in v0_c] + [gf256_inv(v) for v in z1_odd_c])
+
+            t_run = concrete_mc(concrete_sr([SBOX[v] for v in t_run]))
+            k_run = [gf256_mul(k_run[ASURA_KAPPA_PERM[i]], 2) for i in range(32)]
+
+            if r < 5:
+                nx0 = [p0_c[2 * i] for i in range(8)] + [p1_c[2 * i] for i in range(8)]
+                nx1 = [p0_c[2 * i + 1] for i in range(8)] + [p1_c[2 * i + 1] for i in range(8)]
+                cx0, cx1 = nx0, nx1
+                w_val.extend(cx0 + cx1)
+            else:
+                c_val = [p0_c[j] ^ k_run[j] ^ t_run[j] ^ ASURA_RC[12][j] for j in range(16)] + [
+                    p1_c[j] ^ k_run[16 + j] ^ t_run[j] for j in range(16)
+                ]
+
+        assign_mask = (
+            pack_bytes_to_mask(k_val, OFF_K)
+            | pack_bytes_to_mask(w_val, OFF_W)
+            | pack_bytes_to_mask(m_val, OFF_M)
+            | pack_bytes_to_mask(c_val, OFF_C)
+        )
+        got_X = eval_sym_bytes(all_X, assign_mask, CONST_BIT)
+        got_Y = eval_sym_bytes(all_Y, assign_mask, CONST_BIT)
+        if got_X != exp_X or got_Y != exp_Y:
+            mismatches += 1
+
+    print("\n=== ASURA-256 Free-Sub-Round Witness Audit (12 sub-rounds, 384 S-boxes) ===")
+    print(f"Total S-boxes across 12 sub-rounds:           384 (3072 input bits, 3072 output bits)")
+    print(f"Committed witness bytes (sub-rounds 0..10):   352 B (2816 bits)")
+    print(f"Sub-round 11 free S-boxes (uncommitted):      32 B (256 bits, 0 witness DOF)")
+    print(f"Witness Jacobian rank d(Wires)/d(w[0..351]):  {rank_W} / 2816")
+    print(f"Full key+witness Jacobian rank d(X,Y)/d(K,w): {rank_K_W} / 3072")
+    print(f"Sub-round 11 boundary rank w.r.t. C / joint:  {rank_sr11_c} / 256 (joint {rank_sr11_joint} / 512)")
+    print(f"FAEST-ASURA-128 (rot5) Jacobian d(X,Y)/d(k,w):{rank_K128_W} / 2944 (rk {min_full_rk_rank}/128, diff {min_half_diff_rank}/120, {same_idx_collisions}/208 vs k||k {dup_collisions}/208 coll.)")
+    print(f"Concrete trace cross-check (200 random runs): {mismatches} mismatches")
+    assert rank_W == 2816
+    assert rank_K_W == 3072
+    assert rank_K128_W == 2944
+    assert rank_sr11_c == 256 and rank_sr11_joint == 512
+    assert dup_collisions == 208 and same_idx_collisions == 0
+    assert min_full_rk_rank == 128 and min_half_diff_rank == 120 and max_half_diff_rank == 120
+    assert mismatches == 0
+
+
 if __name__ == "__main__":
     verify_areion256_free_round()
     verify_areion512_free_round()
     verify_areion_em2_256_free_rounds()
+    verify_asura256_free_subround()

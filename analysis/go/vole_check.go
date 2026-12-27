@@ -953,7 +953,66 @@ func runVOLECheck(quick bool) {
 		}
 	}
 
-	fmt.Println("=== Go Empirical VOLE / QuickSilver & TEM2-SIV Audit ===")
+	// 4. ASURA-SIV tag avalanche, multi-length roundtrip, and forgery zeroization check
+	var asuraKey [64]byte
+	copy(asuraKey[:], key128[0:64])
+	stAsuraSIV := measureAvalanche(nSIV, 512, 32, func(in, out []byte) {
+		var n [32]byte
+		copy(n[:], in[0:32])
+		_, tAsura := areionpq.AsuraSIVEncrypt(&asuraKey, &n, in[32:48], in[48:64])
+		copy(out, tAsura[:])
+	}, rng)
+
+	for _, pair := range [][2]int{{0, 0}, {19, 19}, {31, 32}, {64, 128}, {300, 333}} {
+		adBuf := make([]byte, pair[0])
+		ptBuf := make([]byte, pair[1])
+		for i := range adBuf {
+			adBuf[i] = byte(0x47 + i*5)
+		}
+		for i := range ptBuf {
+			ptBuf[i] = byte(0x6D + i*9)
+		}
+		cA, tA := areionpq.AsuraSIVEncrypt(&asuraKey, &nonce32, adBuf, ptBuf)
+		pA, okA := areionpq.AsuraSIVDecrypt(&asuraKey, &nonce32, adBuf, cA, &tA)
+		if !okA || string(pA) != string(ptBuf) {
+			panic("AsuraSIV boundary roundtrip failed")
+		}
+	}
+
+	asuraCT, asuraTag := areionpq.AsuraSIVEncrypt(&asuraKey, &nonce32, ad, pt)
+	asuraCTBitRejects := 0
+	asuraCTBitZeroed := 0
+	for bit := 0; bit < len(asuraCT)*8; bit++ {
+		ctBad := append([]byte(nil), asuraCT...)
+		ctBad[bit/8] ^= 1 << (bit % 8)
+		dstBuf := make([]byte, len(asuraCT))
+		for i := range dstBuf {
+			dstBuf[i] = 0xEE
+		}
+		if !areionpq.AsuraSIVDecryptInPlace(&asuraKey, &nonce32, ad, dstBuf, ctBad, &asuraTag) {
+			asuraCTBitRejects++
+			allZero := true
+			for _, v := range dstBuf {
+				if v != 0 {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				asuraCTBitZeroed++
+			}
+		}
+	}
+	asuraTagBitRejects := 0
+	for bit := 0; bit < 256; bit++ {
+		tagBad := asuraTag
+		tagBad[bit/8] ^= 1 << (bit % 8)
+		if _, ok := areionpq.AsuraSIVDecrypt(&asuraKey, &nonce32, ad, asuraCT, &tagBad); !ok {
+			asuraTagBitRejects++
+		}
+	}
+
+	fmt.Println("=== Go Empirical VOLE / QuickSilver, TEM2-SIV & ASURA-SIV Audit ===")
 	fmt.Printf("GF(2^128) field axioms (comm/assoc/dist/Frob):    %d / %d PASS\n", fieldPass, nField)
 	fmt.Printf("GF(2^256) field axioms (comm/assoc/dist/Frob):    %d / %d PASS\n", field256Pass, nField)
 	fmt.Printf("Orthomorphism difference non-degeneracy:          %d / %d PASS\n", orthoPass, nField)
@@ -966,10 +1025,16 @@ func runVOLECheck(quick bool) {
 	fmt.Printf("TEM2-SIV 1-bit ciphertext forgery rejections:     %d / %d (zeroized: %d / %d)\n",
 		ctBitRejects, len(ct)*8, ctBitZeroed, len(ct)*8)
 	fmt.Printf("TEM2-SIV 1-bit tag forgery rejections:            %d / 256 (100.0%%)\n", tagBitRejects)
+	fmt.Printf("ASURA-SIV tag avalanche (meanHW / minHW / maxHW): %.5f / %.5f / %.5f (maxChi2=%.2f)\n",
+		stAsuraSIV.meanHW, stAsuraSIV.minHW, stAsuraSIV.maxHW, stAsuraSIV.maxChi2)
+	fmt.Printf("ASURA-SIV 1-bit ciphertext forgery rejections:    %d / %d (zeroized: %d / %d)\n",
+		asuraCTBitRejects, len(asuraCT)*8, asuraCTBitZeroed, len(asuraCT)*8)
+	fmt.Printf("ASURA-SIV 1-bit tag forgery rejections:           %d / 256 (100.0%%)\n", asuraTagBitRejects)
 
 	if fieldPass != nField || field256Pass != nField || orthoPass != nField ||
 		qsValidPass != nQS || qsCorruptRej != nQS || qs256ValidPass != nQS || qs256CorruptRej != nQS ||
-		math.Abs(stSIV.meanHW-0.5) > 0.006 || ctBitRejects != len(ct)*8 || ctBitZeroed != len(ct)*8 || tagBitRejects != 256 {
-		panic("VOLE / TEM2-SIV verification failed")
+		math.Abs(stSIV.meanHW-0.5) > 0.006 || ctBitRejects != len(ct)*8 || ctBitZeroed != len(ct)*8 || tagBitRejects != 256 ||
+		math.Abs(stAsuraSIV.meanHW-0.5) > 0.006 || asuraCTBitRejects != len(asuraCT)*8 || asuraCTBitZeroed != len(asuraCT)*8 || asuraTagBitRejects != 256 {
+		panic("VOLE / TEM2-SIV / ASURA-SIV verification failed")
 	}
 }

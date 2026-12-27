@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/everanium/areion"
+	areionpq "github.com/everanium/areion-pq"
 )
 
 func slhExpandSeed128Ref(pkSeed, skSeed *[16]byte) (kPub, kSK [64]byte) {
@@ -298,12 +299,41 @@ func runSLHCollisionCheck(quick bool) {
 		copy(out, res[:])
 	}, rng)
 
+	stFAsura128 := measureAvalanche(nSamples, 256, 16, func(in, out []byte) {
+		var adrs [32]byte
+		var m1 [16]byte
+		adrs[3] = in[0]
+		copy(adrs[8:16], in[1:9])
+		adrs[19] = in[9]
+		copy(adrs[22:24], in[10:12])
+		adrs[27] = in[12]
+		copy(adrs[29:32], in[13:16])
+		copy(m1[:], in[16:32])
+		res := areionpq.SLHFAsura128(&pkSeed16, &adrs, &m1)
+		copy(out, res[:])
+	}, rng)
+
+	stFAsura256 := measureAvalanche(nSamples, 384, 32, func(in, out []byte) {
+		var adrs, m1 [32]byte
+		adrs[3] = in[0]
+		copy(adrs[8:16], in[1:9])
+		adrs[19] = in[9]
+		copy(adrs[22:24], in[10:12])
+		adrs[27] = in[12]
+		copy(adrs[29:32], in[13:16])
+		copy(m1[:], in[16:48])
+		res := areionpq.SLHFAsura256(&pkSeed32, &adrs, &m1)
+		copy(out, res[:])
+	}, rng)
+
 	// 2. Empirical multi-target shift-attack verification (10,000 trials)
 	nShift := 10000
 	naiveCollisions := 0
 	prof1Collisions := 0
 	prof2Collisions := 0
 	cat1Collisions := 0
+	asura128Collisions := 0
+	asura256Collisions := 0
 
 	for t := 0; t < nShift; t++ {
 		var adrs1, adrs2, m1 [32]byte
@@ -344,12 +374,23 @@ func runSLHCollisionCheck(quick bool) {
 		if slhF128Ref(&pkSeed16, &kPub128, &adrs1, &m1_16) == slhF128Ref(&pkSeed16, &kPub128, &adrs2, &m1s_16) {
 			cat1Collisions++
 		}
+		// Ensure distinct compact FIPS 205 ADRS between adrs1 and adrs2
+		adrs2Compact := adrs2
+		if slhCompactADRSRef(&adrs1) == slhCompactADRSRef(&adrs2Compact) {
+			adrs2Compact[31] ^= 0x01
+		}
+		if areionpq.SLHFAsura128(&pkSeed16, &adrs1, &m1_16) == areionpq.SLHFAsura128(&pkSeed16, &adrs2Compact, &m1s_16) {
+			asura128Collisions++
+		}
+		if areionpq.SLHFAsura256(&pkSeed32, &adrs1, &m1) == areionpq.SLHFAsura256(&pkSeed32, &adrs2Compact, &m1Shifted) {
+			asura256Collisions++
+		}
 	}
 
-	fmt.Println("=== Go Empirical SLH-DSA-Areion Avalanche & Shift-Collision Audit ===")
+	fmt.Println("=== Go Empirical SLH-DSA-Areion & SLH-DSA-ASURA Avalanche & Shift-Collision Audit ===")
 	fmt.Printf("Samples per primitive: %d\n", nSamples)
-	fmt.Println("Primitive    InBits  OutBits  meanHW   minHW    maxHW    maxBias  maxChi2(255)")
-	fmt.Println("-----------  ------  -------  -------  -------  -------  -------  ------------")
+	fmt.Println("Primitive     InBits  OutBits  meanHW   minHW    maxHW    maxBias  maxChi2(255)")
+	fmt.Println("------------  ------  -------  -------  -------  -------  -------  ------------")
 	rows := []struct {
 		name string
 		inB  int
@@ -359,12 +400,14 @@ func runSLHCollisionCheck(quick bool) {
 		{"SLHF128", 384, 128, stF128},
 		{"SLHF256", 512, 256, stF256},
 		{"SLHFTEM256", 512, 256, stFTEM256},
+		{"SLHFAsura128", 256, 128, stFAsura128},
+		{"SLHFAsura256", 384, 256, stFAsura256},
 		{"SLHH128", 384, 128, stH128},
 		{"SLHH256", 768, 256, stH256},
 		{"SLHPRF256", 256, 256, stPRF256},
 	}
 	for _, r := range rows {
-		fmt.Printf("%-11s  %6d  %7d  %.5f  %.5f  %.5f  %.5f  %12.2f\n",
+		fmt.Printf("%-12s  %6d  %7d  %.5f  %.5f  %.5f  %.5f  %12.2f\n",
 			r.name, r.inB, r.outB, r.st.meanHW, r.st.minHW, r.st.maxHW, r.st.maxBias, r.st.maxChi2)
 		if math.Abs(r.st.meanHW-0.5) > 0.005 || r.st.minHW < 0.485 || r.st.maxHW > 0.515 {
 			panic(fmt.Sprintf("%s failed strict avalanche criterion", r.name))
@@ -376,8 +419,11 @@ func runSLHCollisionCheck(quick bool) {
 	fmt.Printf("SLHF128 (Disjoint DM512) collisions:         %d / %d (0.0%%)\n", cat1Collisions, nShift)
 	fmt.Printf("SLHF256 (Profile I DM512) collisions:        %d / %d (0.0%%)\n", prof1Collisions, nShift)
 	fmt.Printf("SLHFTEM256 (Profile II MiddleTweak) colls:   %d / %d (0.0%%)\n", prof2Collisions, nShift)
+	fmt.Printf("SLHFAsura128 (ASURA-256 rot5 TBC) colls:     %d / %d (0.0%%)\n", asura128Collisions, nShift)
+	fmt.Printf("SLHFAsura256 (ASURA-256 12-sr TBC) colls:    %d / %d (0.0%%)\n", asura256Collisions, nShift)
 
-	if naiveCollisions != nShift || cat1Collisions != 0 || prof1Collisions != 0 || prof2Collisions != 0 {
+	if naiveCollisions != nShift || cat1Collisions != 0 || prof1Collisions != 0 || prof2Collisions != 0 ||
+		asura128Collisions != 0 || asura256Collisions != 0 {
 		panic("tweak-shift collision check failed")
 	}
 }

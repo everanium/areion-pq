@@ -1,0 +1,138 @@
+//go:build arm64 && !purego
+
+#include "textflag.h"
+
+DATA asura_pq_rc<>+0x00(SB)/8, $0xb2c5fef075817b9d
+DATA asura_pq_rc<>+0x08(SB)/8, $0x0684704ce620c00a
+DATA asura_pq_rc<>+0x10(SB)/8, $0x5c2f996a4b1b668b
+DATA asura_pq_rc<>+0x18(SB)/8, $0x98b498f88a0c21b8
+DATA asura_pq_rc<>+0x20(SB)/8, $0x55712f21c9090234
+DATA asura_pq_rc<>+0x28(SB)/8, $0x9d8f4b3be494dc11
+DATA asura_pq_rc<>+0x30(SB)/8, $0xd6d27b5b4f006bb7
+DATA asura_pq_rc<>+0x38(SB)/8, $0x53864f16e3826b0e
+DATA asura_pq_rc<>+0x40(SB)/8, $0x3b8399ba6b24b0cb
+DATA asura_pq_rc<>+0x48(SB)/8, $0xeb92443377b472b2
+DATA asura_pq_rc<>+0x50(SB)/8, $0xa2b2a5e39d36cd7e
+DATA asura_pq_rc<>+0x58(SB)/8, $0x290f45e789390c42
+DATA asura_pq_rc<>+0x60(SB)/8, $0x798f845e4115c26c
+DATA asura_pq_rc<>+0x68(SB)/8, $0x218b532492bc867b
+DATA asura_pq_rc<>+0x70(SB)/8, $0x67b6659f6aa7ca29
+DATA asura_pq_rc<>+0x78(SB)/8, $0x7c8bd8d89b5a7770
+DATA asura_pq_rc<>+0x80(SB)/8, $0xc97f2f2b5f630d4d
+DATA asura_pq_rc<>+0x88(SB)/8, $0x7f759a29347f4898
+DATA asura_pq_rc<>+0x90(SB)/8, $0x843b30bb6b843086
+DATA asura_pq_rc<>+0x98(SB)/8, $0x366d2254587918ca
+DATA asura_pq_rc<>+0xa0(SB)/8, $0xd90b9d9e47bd0782
+DATA asura_pq_rc<>+0xa8(SB)/8, $0x628b92c69938982f
+DATA asura_pq_rc<>+0xb0(SB)/8, $0x39b59e6a4b87df3c
+DATA asura_pq_rc<>+0xb8(SB)/8, $0x5c2379fa1651fa46
+DATA asura_pq_rc<>+0xc0(SB)/8, $0xf2e728b52ca275d6
+DATA asura_pq_rc<>+0xc8(SB)/8, $0x58b254886f73e9e4
+GLOBL asura_pq_rc<>(SB), (RODATA|NOPTR), $208
+
+// +0..31:  asuraKappaIdx0, asuraKappaIdx1 (2-reg VTBL indices for kappa)
+// +32..47: 0x1b x 16 (GF(2^8) xtime polynomial)
+DATA asura_pq_arm64_consts<>+0x00(SB)/8, $0x1615001f02011c0b
+DATA asura_pq_arm64_consts<>+0x08(SB)/8, $0x1e1d08170a091403
+DATA asura_pq_arm64_consts<>+0x10(SB)/8, $0x0605100f12110c1b
+DATA asura_pq_arm64_consts<>+0x18(SB)/8, $0x0e0d18071a190413
+DATA asura_pq_arm64_consts<>+0x20(SB)/8, $0x1b1b1b1b1b1b1b1b
+DATA asura_pq_arm64_consts<>+0x28(SB)/8, $0x1b1b1b1b1b1b1b1b
+GLOBL asura_pq_arm64_consts<>(SB), (RODATA|NOPTR), $48
+
+#define ASURA_PQ_KAPPA_ARM64(K0, K1, IDX0, IDX1, POLY1B, T0, T1) \
+	VTBL IDX0.B16, [K0.B16, K1.B16], T0.B16 \
+	VTBL IDX1.B16, [K0.B16, K1.B16], T1.B16 \
+	VSSHR $7, T0.B16, K0.B16 \
+	VSHL $1, T0.B16, T0.B16 \
+	VAND POLY1B.B16, K0.B16, K0.B16 \
+	VEOR T0.B16, K0.B16, K0.B16 \
+	VSSHR $7, T1.B16, K1.B16 \
+	VSHL $1, T1.B16, T1.B16 \
+	VAND POLY1B.B16, K1.B16, K1.B16 \
+	VEOR T1.B16, K1.B16, K1.B16
+
+#define ASURA_PQ_WITNESS_EVEN_ARM64 \
+	VLD1.P 16(R5), [V19.B16] \
+	VEOR V16.B16, V19.B16, V19.B16 \
+	VEOR V18.B16, V19.B16, V19.B16 \
+	VEOR V17.B16, V18.B16, V20.B16 \
+	AESD V19.B16, V0.B16; AESIMC V0.B16, V0.B16 \
+	AESD V20.B16, V1.B16; AESIMC V1.B16, V1.B16 \
+	VST1.P [V0.B16, V1.B16], 32(R1) \
+	AESE V7.B16, V18.B16; AESMC V18.B16, V18.B16 \
+	ASURA_PQ_KAPPA_ARM64(V16, V17, V4, V5, V6, V19, V20)
+
+#define ASURA_PQ_WITNESS_ODD_ARM64 \
+	VLD1.P 16(R5), [V19.B16] \
+	VEOR V16.B16, V19.B16, V19.B16 \
+	VEOR V18.B16, V19.B16, V19.B16 \
+	VEOR V17.B16, V18.B16, V20.B16 \
+	AESE V19.B16, V0.B16; AESMC V0.B16, V0.B16 \
+	AESD V20.B16, V1.B16; AESIMC V1.B16, V1.B16 \
+	AESE V7.B16, V18.B16; AESMC V18.B16, V18.B16 \
+	ASURA_PQ_KAPPA_ARM64(V16, V17, V4, V5, V6, V19, V20)
+
+#define ASURA_PQ_WITNESS_STEP_ARM64 \
+	ASURA_PQ_WITNESS_EVEN_ARM64 \
+	ASURA_PQ_WITNESS_ODD_ARM64 \
+	VUZP1 V1.B16, V0.B16, V2.B16 \
+	VUZP2 V1.B16, V0.B16, V1.B16 \
+	VMOV V2.B16, V0.B16 \
+	VST1.P [V0.B16, V1.B16], 32(R1)
+
+// func asura256ExtractWitnessAsm(c *[32]byte, w *[352]byte, m, key *[32]byte, tweak *[16]byte)
+// Uses strictly volatile V0..V2, V4..V7, V16..V20 and R0..R6 (zero V8..V15 / R18..R28 usage).
+TEXT ·asura256ExtractWitnessAsm(SB), NOSPLIT, $0-40
+	MOVD c+0(FP), R0
+	MOVD w+8(FP), R1
+	MOVD m+16(FP), R2
+	MOVD key+24(FP), R3
+	MOVD tweak+32(FP), R4
+	MOVD $asura_pq_rc<>(SB), R5
+	MOVD $asura_pq_arm64_consts<>(SB), R6
+
+	VLD1 (R2), [V0.B16, V1.B16]
+	VLD1 (R3), [V16.B16, V17.B16]
+	VLD1 (R4), [V18.B16]
+	VLD1.P 32(R6), [V4.B16, V5.B16]
+	VLD1 (R6), [V6.B16]
+	VEOR V7.B16, V7.B16, V7.B16
+
+	ASURA_PQ_WITNESS_STEP_ARM64
+	ASURA_PQ_WITNESS_STEP_ARM64
+	ASURA_PQ_WITNESS_STEP_ARM64
+	ASURA_PQ_WITNESS_STEP_ARM64
+	ASURA_PQ_WITNESS_STEP_ARM64
+
+	ASURA_PQ_WITNESS_EVEN_ARM64
+	ASURA_PQ_WITNESS_ODD_ARM64
+
+	VLD1 (R5), [V19.B16]
+	VEOR V16.B16, V19.B16, V19.B16
+	VEOR V18.B16, V19.B16, V19.B16
+	VEOR V17.B16, V18.B16, V20.B16
+	VEOR V19.B16, V0.B16, V0.B16
+	VEOR V20.B16, V1.B16, V1.B16
+	VST1 [V0.B16, V1.B16], (R0)
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+	VEOR V20.B16, V20.B16, V20.B16
+	MOVD ZR, R0
+	MOVD ZR, R1
+	MOVD ZR, R2
+	MOVD ZR, R3
+	MOVD ZR, R4
+	MOVD ZR, R5
+	MOVD ZR, R6
+	RET

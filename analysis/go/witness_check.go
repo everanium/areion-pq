@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/everanium/areion"
+	areionpq "github.com/everanium/areion-pq"
 )
 
 var rcP1 = [10][16]byte{
@@ -257,14 +258,17 @@ func runWitnessCheck(quick bool) {
 	p1Pass := 0
 	p2Pass := 0
 	em2Pass := 0
+	asuraPass := 0
 
 	for t := 0; t < nTrials; t++ {
 		var m, k1, k2 [32]byte
+		var tw16 [16]byte
 		for i := 0; i < 32; i++ {
 			m[i] = byte(rng.Uint32())
 			k1[i] = byte(rng.Uint32())
 			k2[i] = byte(rng.Uint32())
 		}
+		copy(tw16[:], k2[0:16])
 		var key64 [64]byte
 		copy(key64[0:32], k1[:])
 		copy(key64[32:64], k2[:])
@@ -295,6 +299,15 @@ func runWitnessCheck(quick bool) {
 		expCEM2 := areion.EM2Encrypt256(&key64, &m)
 		if cEM2 == expCEM2 && verifyWitnessEM2Ref(&m, &cEM2, &k1, &k2, &wEM2) {
 			em2Pass++
+		}
+
+		// 4. ASURA-256 witness extraction & verification
+		var cAsura, expCAsura [32]byte
+		var wAsura [352]byte
+		areionpq.ExtractWitnessAsura256(&cAsura, &wAsura, &m, &k1, &tw16)
+		areion.AsuraEncryptOTF(&expCAsura, &m, &k1, &tw16)
+		if cAsura == expCAsura && areionpq.VerifyWitnessAsura256(&m, &cAsura, &k1, &tw16, &wAsura) {
+			asuraPass++
 		}
 	}
 
@@ -366,19 +379,87 @@ func runWitnessCheck(quick bool) {
 		}
 	}
 
-	fmt.Println("=== Go Empirical Witness & Round 9 Free-S-Box Verification ===")
-	fmt.Printf("Random P1 witness extractions & degree-2 checks:  %d / %d PASS\n", p1Pass, nTrials)
-	fmt.Printf("Random P2 witness extractions & degree-2 checks:  %d / %d PASS\n", p2Pass, nTrials)
-	fmt.Printf("Random EM2 witness extractions & degree-2 checks: %d / %d PASS\n", em2Pass, nTrials)
-	fmt.Printf("Exhaustive 1-bit witness corruptions rejected:    %d / %d (100.0%%)\n", wBitRejects, wBitTotal)
-	fmt.Printf("Round 8->9 boundary 1-bit corruptions rejected:   %d / %d (100.0%%)\n", r8BitRejects, r8BitTotal)
-	fmt.Printf("Final output C 1-bit corruptions rejected (R9):   %d / %d (100.0%%)\n", cBitRejects, cBitTotal)
-	fmt.Printf("Secret key K1 1-bit corruptions rejected:         %d / %d (100.0%%)\n", kBitRejects, kBitTotal)
-	fmt.Printf("Random multi-bit witness corruptions rejected:    %d / %d (100.0%%)\n", randRejects, nTrials)
+	// ASURA-256 exhaustive single-bit corruption across all 2816 witness bits, 256 C bits, 256 K bits, 128 T bits
+	origTier := areionpq.Tier()
+	_ = areionpq.SetTier("purego") // exercise algebraic 384-S-box degree-2 verifier directly
+	asuraWRejects := 0
+	asuraWTotal := nExhaust * 2816
+	asuraSR10Rejects := 0
+	asuraSR10Total := nExhaust * 256
+	asuraCRejects := 0
+	asuraCTotal := nExhaust * 256
+	asuraKRejects := 0
+	asuraKTotal := nExhaust * 256
+	asuraTRejects := 0
+	asuraTTotal := nExhaust * 128
 
-	if p1Pass != nTrials || p2Pass != nTrials || em2Pass != nTrials ||
+	for e := 0; e < nExhaust; e++ {
+		var m, key [32]byte
+		var tw [16]byte
+		for i := 0; i < 32; i++ {
+			m[i] = byte(rng.Uint32())
+			key[i] = byte(rng.Uint32())
+		}
+		for i := 0; i < 16; i++ {
+			tw[i] = byte(rng.Uint32())
+		}
+		var c [32]byte
+		var w [352]byte
+		areionpq.ExtractWitnessAsura256(&c, &w, &m, &key, &tw)
+
+		for bit := 0; bit < 2816; bit++ {
+			wBad := w
+			wBad[bit/8] ^= 1 << (bit % 8)
+			if !areionpq.VerifyWitnessAsura256(&m, &c, &key, &tw, &wBad) {
+				asuraWRejects++
+				if bit >= 320*8 {
+					asuraSR10Rejects++
+				}
+			}
+		}
+		for bit := 0; bit < 256; bit++ {
+			cBad := c
+			cBad[bit/8] ^= 1 << (bit % 8)
+			if !areionpq.VerifyWitnessAsura256(&m, &cBad, &key, &tw, &w) {
+				asuraCRejects++
+			}
+			kBad := key
+			kBad[bit/8] ^= 1 << (bit % 8)
+			if !areionpq.VerifyWitnessAsura256(&m, &c, &kBad, &tw, &w) {
+				asuraKRejects++
+			}
+		}
+		for bit := 0; bit < 128; bit++ {
+			tBad := tw
+			tBad[bit/8] ^= 1 << (bit % 8)
+			if !areionpq.VerifyWitnessAsura256(&m, &c, &key, &tBad, &w) {
+				asuraTRejects++
+			}
+		}
+	}
+	_ = areionpq.SetTier(origTier)
+
+	fmt.Println("=== Go Empirical Witness & Free-Round / Free-Sub-Round Verification ===")
+	fmt.Printf("Random P1 witness extractions & degree-2 checks:    %d / %d PASS\n", p1Pass, nTrials)
+	fmt.Printf("Random P2 witness extractions & degree-2 checks:    %d / %d PASS\n", p2Pass, nTrials)
+	fmt.Printf("Random EM2 witness extractions & degree-2 checks:   %d / %d PASS\n", em2Pass, nTrials)
+	fmt.Printf("Random ASURA witness extractions & degree-2 checks: %d / %d PASS\n", asuraPass, nTrials)
+	fmt.Printf("Exhaustive 1-bit Areion witness flips rejected:     %d / %d (100.0%%)\n", wBitRejects, wBitTotal)
+	fmt.Printf("Round 8->9 boundary 1-bit corruptions rejected:     %d / %d (100.0%%)\n", r8BitRejects, r8BitTotal)
+	fmt.Printf("Final output C 1-bit corruptions rejected (R9):     %d / %d (100.0%%)\n", cBitRejects, cBitTotal)
+	fmt.Printf("Secret key K1 1-bit corruptions rejected:           %d / %d (100.0%%)\n", kBitRejects, kBitTotal)
+	fmt.Printf("Exhaustive 1-bit ASURA witness flips rejected:      %d / %d (100.0%%)\n", asuraWRejects, asuraWTotal)
+	fmt.Printf("ASURA sub-round 10->11 boundary flips rejected:     %d / %d (100.0%%)\n", asuraSR10Rejects, asuraSR10Total)
+	fmt.Printf("ASURA output C / key K / tweak T flips rejected:    %d/%d, %d/%d, %d/%d (100.0%%)\n",
+		asuraCRejects, asuraCTotal, asuraKRejects, asuraKTotal, asuraTRejects, asuraTTotal)
+	fmt.Printf("Random multi-bit witness corruptions rejected:      %d / %d (100.0%%)\n", randRejects, nTrials)
+
+	if p1Pass != nTrials || p2Pass != nTrials || em2Pass != nTrials || asuraPass != nTrials ||
 		wBitRejects != wBitTotal || r8BitRejects != r8BitTotal ||
-		cBitRejects != cBitTotal || kBitRejects != kBitTotal || randRejects != nTrials {
+		cBitRejects != cBitTotal || kBitRejects != kBitTotal ||
+		asuraWRejects != asuraWTotal || asuraSR10Rejects != asuraSR10Total ||
+		asuraCRejects != asuraCTotal || asuraKRejects != asuraKTotal || asuraTRejects != asuraTTotal ||
+		randRejects != nTrials {
 		panic("witness verification check failed")
 	}
 }

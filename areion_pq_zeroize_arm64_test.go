@@ -98,6 +98,22 @@ func testAreionPQArchAsmKernels(t *testing.T, tier string, res *[areionTotalWord
 		if word, off, found := scanForAreionWords(res, targets); found {
 			t.Fatalf("[%s] areion256ExtractWitnessAsm leaked word %#016x at offset %d", tier, word, off)
 		}
+
+		cAsura := new([32]byte)
+		wAsura := new([352]byte)
+		tweakAsura := new([16]byte)
+		for i := 0; i < 16; i++ {
+			tweakAsura[i] = byte(0x97 + i*7)
+		}
+		if written := captureAreionFrameAndRegResidue(func() {
+			asura256ExtractWitnessAsm(cAsura, wAsura, m, k1, tweakAsura)
+		}, res); written == 0 {
+			t.Fatalf("[%s] asura256ExtractWitnessAsm: probe missed stack window", tier)
+		}
+		asuraTargets := bytesToNonZeroWords(m[:], k1[:], tweakAsura[:], cAsura[:], wAsura[:])
+		if word, off, found := scanForAreionWords(res, asuraTargets); found {
+			t.Fatalf("[%s] asura256ExtractWitnessAsm leaked word %#016x at offset %d", tier, word, off)
+		}
 	}
 
 	if hasPMULL {

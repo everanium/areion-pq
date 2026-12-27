@@ -80,7 +80,7 @@ def slh_dsa_sizes(n: int, h: int, d: int, hp: int, a: int, k: int, w: int) -> di
 
 
 def tabulate_track1_faest() -> None:
-    print("=== Track 1: FAEST-Areion Witness & Signature Size Audit ===")
+    print("=== Track 1: FAEST-Areion & FAEST-ASURA Witness & Signature Size Audit ===")
     variants = [
         ("FAEST-Areion-128s",     16, 16, 288, 13, 320, 32, 48, 64, 6448),
         ("FAEST-Areion-128f",     16, 16, 288, 16, 320, 32, 48, 64, 7456),
@@ -88,6 +88,10 @@ def tabulate_track1_faest() -> None:
         ("FAEST-Areion-256f",     32, 32, 288, 32, 320, 32, 64, 96, 20512),
         ("FAEST-Areion-EM2-256s", 32, 32, 576, 26, 640, 64, 64, 96, 25696),
         ("FAEST-Areion-EM2-256f", 32, 32, 576, 32, 640, 64, 64, 96, 30368),
+        ("FAEST-ASURA-128s",      16, 16, 352, 13, 384, 32, 48, 64, 7280),
+        ("FAEST-ASURA-128f",      16, 16, 352, 16, 384, 32, 48, 64, 8480),
+        ("FAEST-ASURA-256s",      32, 32, 352, 26, 384, 32, 64, 96, 19872),
+        ("FAEST-ASURA-256f",      32, 32, 352, 32, 384, 32, 64, 96, 22560),
     ]
     print("Variant                  lam   k_B  w_B   L_B (L_bits)   S-Boxes (Free)  tau   PK_B  SK_B   Sig_B")
     print("-----------------------  ---  ----  ---  --------------  --------------  ---  -----  ----  ------")
@@ -112,6 +116,7 @@ def tabulate_track1_faest() -> None:
         ("FAEST-256 (2x AES-256 + KeySched)",   14, 500,   0, 512, 4096, "+60.0% larger"),
         ("FAEST-EM-256 (Rijndael-256 14r raw)", 14, 448,   0, 480, 3840, "+50.0% larger"),
         ("FAEST-EM-256 (Rijndael-256 13r opt)", 14, 448,  32, 448, 3584, "+40.0% larger"),
+        ("FAEST-ASURA-256 (ASURA-256 12sr)",    12, 384,  32, 384, 3072, "-25.0% vs 4096b, -20.0% vs 3840b (dedicated TBC)"),
         ("FAEST-Areion-256 (Areion-256 10r)",   10, 320,  32, 320, 2560, "Baseline (-33.3% vs 3840b, -28.6% vs 3584b)"),
     ]
     print("OWF Construction                      Rounds  Total SB  Free SB  Witness L_B  Witness L_bits  Relative Witness Size")
@@ -121,13 +126,17 @@ def tabulate_track1_faest() -> None:
 
 
 def tabulate_track2_slh_dsa() -> None:
-    print("\n=== Track 2: SLH-DSA-Areion (NIST FIPS 205) Parameter & Cost Audit ===")
+    print("\n=== Track 2: SLH-DSA-Areion & SLH-DSA-ASURA (NIST FIPS 205) Parameter & Cost Audit ===")
     params = [
         ("SLH-DSA-Areion-128f",     16, 66, 22, 3,  6, 33, 16, 17088),
         ("SLH-DSA-Areion-128s",     16, 63,  7, 9, 12, 14, 16,  7856),
         ("SLH-DSA-Areion-256f",     32, 68, 17, 4,  9, 35, 16, 49856),
         ("SLH-DSA-Areion-256s",     32, 64,  8, 8, 14, 22, 16, 29792),
         ("SLH-DSA-Areion-TEM-256f", 32, 68, 17, 4,  9, 35, 16, 49856),
+        ("SLH-DSA-ASURA-128f",      16, 66, 22, 3,  6, 33, 16, 17088),
+        ("SLH-DSA-ASURA-128s",      16, 63,  7, 9, 12, 14, 16,  7856),
+        ("SLH-DSA-ASURA-256f",      32, 68, 17, 4,  9, 35, 16, 49856),
+        ("SLH-DSA-ASURA-256s",      32, 64,  8, 8, 14, 22, 16, 29792),
     ]
     print("Parameter Set             n   h   d   h'  a   k   len  PK_B  SK_B   Sig_B   Sign Hashes  Verify Hashes (max)")
     print("------------------------  --  --  --  --  --  --  ---  ----  ----  ------  -----------  -------------------")
@@ -145,6 +154,7 @@ def tabulate_track2_slh_dsa() -> None:
         ("SLH-DSA-Areion-128f/s (DM512)",    "Areion-512 (15r)",      "60 AESENC/LAST insns (15/blk x4)", "1 call (64 B)",  "1 call (64 B)"),
         ("SLH-DSA-Areion-256f/s (DM512)",    "Areion-512 (15r)",      "60 AESENC/LAST insns (15/blk x4)", "1 call (64 B)",  "2 calls (128 B)"),
         ("SLH-DSA-Areion-TEM-256f (TEM256)", "Areion-256 (10r+10r)",  "40 AESENC/LAST insns (20r/blk)",   "1 call (32 B)",  "2 calls (128 B)"),
+        ("SLH-DSA-ASURA-128/256 (ASURA256)", "ASURA-256 (12sr TBC)",  "24 AESDEC/ENC + 6 AESENC tweak",   "1 call (32 B)",  "1/2 DM512 calls"),
         ("SLH-DSA-SHA2-128f/s (FIPS 205)",   "SHA-256 (64r ARX)",     "64 sequential ARX rounds/blk",     "1 blk (precomp)","1 blk (precomp)"),
         ("SLH-DSA-SHA2-256f/s (FIPS 205)",   "SHA-256/512 (64/80r)",  "64/80 sequential ARX rounds/blk",  "1 blk (SHA-256)","1 blk (SHA-512)"),
         ("SLH-DSA-SHAKE-128/256 (FIPS 205)", "Keccak-f[1600] (24r)",  "24 sequential 1600-bit rounds",    "1 perm (136 B)", "1 perm (136 B)"),
@@ -156,11 +166,12 @@ def tabulate_track2_slh_dsa() -> None:
 
 
 def tabulate_track3_tem2_siv() -> None:
-    print("\n=== Track 3: Areion-TEM2-SIV Wide-Block AEAD vs Classical AEAD Bounds ===")
+    print("\n=== Track 3: Areion-TEM2-SIV & ASURA-SIV Wide-Block AEAD vs Classical AEAD Bounds ===")
     aead_comp = [
         ("AES-256-GCM (NIST SP 800-38D)",  128, 256,  96, 128, "2^64.0 (birthday)",  "2^32.0",  "CATASTROPHIC (GHASH key leak + XOR stream)"),
         ("AES-256-GCM-SIV (RFC 8452)",     128, 256,  96, 128, "2^64.0 (birthday)",  "2^32.0",  "128-bit MRAE (capped by 128b block birthday)"),
         ("Areion-OPP-256 (MEM 256b)",      256, 256, 128, 256, "2^128.0 (birthday)", "2^64.0",  "Nonce-respecting (mask-recovery on repeat)"),
+        ("ASURA-SIV (Wide-Block TBC)",     256, 512, 256, 256, "2^128.0 (256b XEX)", "2^64.0",  "Full 256-bit SIV + 2-stage KDF + 256-bit XEX MRAE"),
         ("Areion-TEM2-SIV (Wide-Block)",   512, 1024, 256, 256, "2^341.3 (2n/3 BBB)", "2^170.7", "Full 256-bit SIV + 512-bit wide-block TPRP"),
     ]
     print("AEAD Construction               Block b  Key k    Nonce   Tag    Classical Bound      Quantum    Nonce-Misuse Behavior")

@@ -24,3 +24,13 @@ Committed witness bytes (2 x 288 B):          576 B (4608 bits)
 Uncommitted free S-boxes (Round 9 P1 + P2):   64 B (512 bits, 0 extra witness DOF)
 Combined witness Jacobian rank d(Y)/d(w):     4608 / 4608
 Full key+witness Jacobian rank d(X,Y)/d(K,w): 4864 / 4864
+
+=== ASURA-256 Free-Sub-Round Witness Audit (12 sub-rounds, 384 S-boxes) ===
+Total S-boxes across 12 sub-rounds:           384 (3072 input bits, 3072 output bits)
+Committed witness bytes (sub-rounds 0..10):   352 B (2816 bits)
+Sub-round 11 free S-boxes (uncommitted):      32 B (256 bits, 0 witness DOF)
+Witness Jacobian rank d(Wires)/d(w[0..351]):  2816 / 2816
+Full key+witness Jacobian rank d(X,Y)/d(K,w): 3072 / 3072
+Sub-round 11 boundary rank w.r.t. C / joint:  256 / 256 (joint 512 / 512)
+FAEST-ASURA-128 (rot5) Jacobian d(X,Y)/d(k,w):2944 / 2944 (rk 128/128, diff 120/120, 0/208 vs k||k 208/208 coll.)
+Concrete trace cross-check (200 random runs): 0 mismatches

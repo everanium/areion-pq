@@ -1045,8 +1045,7 @@ func SLHCompactADRS(adrs *[32]byte) [16]byte {
 	return c
 }
 
-// SLHPRF128 evaluates PRF(K_sk, ADRS) -> 16 bytes for SLH-DSA-Areion-128{f,s}.
-func SLHPRF128(kSK *[64]byte, adrs *[32]byte) [16]byte {
+func slhPRF128Core(kSK *[64]byte, adrs *[32]byte) [16]byte {
 	y := areion.SoEM256(kSK, adrs)
 	var out [16]byte
 	copy(out[:], y[0:16])
@@ -1055,17 +1054,51 @@ func SLHPRF128(kSK *[64]byte, adrs *[32]byte) [16]byte {
 	return out
 }
 
+//go:noinline
+func slhPRF128Body(out *[16]byte, kSK *[64]byte, adrs *[32]byte) {
+	*out = slhPRF128Core(kSK, adrs)
+}
+
+// SLHPRF128 evaluates PRF(K_sk, ADRS) -> 16 bytes for SLH-DSA-Areion-128{f,s}.
+func SLHPRF128(kSK *[64]byte, adrs *[32]byte) [16]byte {
+	var out [16]byte
+	preGrowSoftwareStack()
+	slhPRF128Body(&out, kSK, adrs)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
+}
+
+//go:noinline
+func slhPRF256Body(out *[32]byte, kSK *[64]byte, adrs *[32]byte) {
+	*out = areion.SoEM256(kSK, adrs)
+}
+
 // SLHPRF256 evaluates PRF(K_sk, ADRS) -> 32 bytes for SLH-DSA-Areion-256{f,s}.
 func SLHPRF256(kSK *[64]byte, adrs *[32]byte) [32]byte {
-	return areion.SoEM256(kSK, adrs)
+	var out [32]byte
+	preGrowSoftwareStack()
+	slhPRF256Body(&out, kSK, adrs)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
+}
+
+//go:noinline
+func slhPRF256x4Body(out *[4][32]byte, kSK *[64]byte, adrs *[4][32]byte) {
+	keys := [4][64]byte{*kSK, *kSK, *kSK, *kSK}
+	*out = areion.SoEM256x4(&keys, adrs)
+	clear(keys[:])
+	runtime.KeepAlive(&keys)
 }
 
 // SLHPRF256x4 evaluates PRF(K_sk, ADRS) on four 32-byte addresses in parallel.
 func SLHPRF256x4(kSK *[64]byte, adrs *[4][32]byte) [4][32]byte {
-	keys := [4][64]byte{*kSK, *kSK, *kSK, *kSK}
-	out := areion.SoEM256x4(&keys, adrs)
-	clear(keys[:])
-	runtime.KeepAlive(&keys)
+	var out [4][32]byte
+	preGrowSoftwareStack()
+	slhPRF256x4Body(&out, kSK, adrs)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
 	return out
 }
 
@@ -1081,12 +1114,26 @@ func slhF128Core(pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1 *[16]byte)
 	d := areion.DM512(&b)
 	var out [16]byte
 	copy(out[:], d[0:16])
+	clear(b[:])
+	clear(d[:])
+	runtime.KeepAlive(&b)
+	runtime.KeepAlive(&d)
 	return out
+}
+
+//go:noinline
+func slhF128Body(out *[16]byte, pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1 *[16]byte) {
+	*out = slhF128Core(pkSeed, kPub, adrs, m1)
 }
 
 // SLHF128 evaluates the tweakable hash F(K_pub, ADRS, M_1) -> 16 bytes for n = 16.
 func SLHF128(pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1 *[16]byte) [16]byte {
-	return slhF128Core(pkSeed, kPub, adrs, m1)
+	var out [16]byte
+	preGrowSoftwareStack()
+	slhF128Body(&out, pkSeed, kPub, adrs, m1)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
 func slhF256Core(kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) [32]byte {
@@ -1097,24 +1144,49 @@ func slhF256Core(kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) [32]byte {
 		binary.LittleEndian.PutUint64(b[i:i+8], v0)
 		binary.LittleEndian.PutUint64(b[32+i:32+i+8], v1)
 	}
-	return areion.DM512(&b)
+	out := areion.DM512(&b)
+	clear(b[:])
+	runtime.KeepAlive(&b)
+	return out
+}
+
+//go:noinline
+func slhF256Body(out *[32]byte, kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) {
+	*out = slhF256Core(kPub, adrs, m1)
 }
 
 // SLHF256 evaluates the tweakable hash F(K_pub, ADRS, M_1) -> 32 bytes for n = 32 (Profile I DM512-Clamped).
 func SLHF256(kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) [32]byte {
-	return slhF256Core(kPub, adrs, m1)
+	var out [32]byte
+	preGrowSoftwareStack()
+	slhF256Body(&out, kPub, adrs, m1)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
 func slhFTEM256Core(kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) [32]byte {
 	enc := areion.TEMEncrypt256(kPub, m1, adrs)
 	var out [32]byte
 	xor32(&out, &enc, m1)
+	clear(enc[:])
+	runtime.KeepAlive(&enc)
 	return out
+}
+
+//go:noinline
+func slhFTEM256Body(out *[32]byte, kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) {
+	*out = slhFTEM256Core(kPub, adrs, m1)
 }
 
 // SLHFTEM256 evaluates the tweakable hash F(K_pub, ADRS, M_1) -> 32 bytes for TEM-256f (Profile II TEM-MiddleTweak).
 func SLHFTEM256(kPub *[64]byte, adrs *[32]byte, m1 *[32]byte) [32]byte {
-	return slhFTEM256Core(kPub, adrs, m1)
+	var out [32]byte
+	preGrowSoftwareStack()
+	slhFTEM256Body(&out, kPub, adrs, m1)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
 func slhH128Core(pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1, m2 *[16]byte) [16]byte {
@@ -1131,12 +1203,28 @@ func slhH128Core(pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1, m2 *[16]b
 	d := areion.DM512(&b)
 	var out [16]byte
 	copy(out[:], d[0:16])
+	clear(c[:])
+	clear(b[:])
+	clear(d[:])
+	runtime.KeepAlive(&c)
+	runtime.KeepAlive(&b)
+	runtime.KeepAlive(&d)
 	return out
+}
+
+//go:noinline
+func slhH128Body(out *[16]byte, pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1, m2 *[16]byte) {
+	*out = slhH128Core(pkSeed, kPub, adrs, m1, m2)
 }
 
 // SLHH128 evaluates the 2-to-1 tweakable hash H(K_pub, ADRS, M_1 || M_2) -> 16 bytes for n = 16.
 func SLHH128(pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte, m1, m2 *[16]byte) [16]byte {
-	return slhH128Core(pkSeed, kPub, adrs, m1, m2)
+	var out [16]byte
+	preGrowSoftwareStack()
+	slhH128Body(&out, pkSeed, kPub, adrs, m1, m2)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
 func slhH256Core(kPub *[64]byte, adrs *[32]byte, m1, m2 *[32]byte) [32]byte {
@@ -1155,16 +1243,32 @@ func slhH256Core(kPub *[64]byte, adrs *[32]byte, m1, m2 *[32]byte) [32]byte {
 		binary.LittleEndian.PutUint64(b2[32+i:32+i+8], w1)
 	}
 	b2[0] ^= 0x02
-	return areion.DM512(&b2)
+	out := areion.DM512(&b2)
+	clear(b1[:])
+	clear(b2[:])
+	clear(v1[:])
+	runtime.KeepAlive(&b1)
+	runtime.KeepAlive(&b2)
+	runtime.KeepAlive(&v1)
+	return out
+}
+
+//go:noinline
+func slhH256Body(out *[32]byte, kPub *[64]byte, adrs *[32]byte, m1, m2 *[32]byte) {
+	*out = slhH256Core(kPub, adrs, m1, m2)
 }
 
 // SLHH256 evaluates the 2-to-1 tweakable hash H(K_pub, ADRS, M_1 || M_2) -> 32 bytes for n = 32.
 func SLHH256(kPub *[64]byte, adrs *[32]byte, m1, m2 *[32]byte) [32]byte {
-	return slhH256Core(kPub, adrs, m1, m2)
+	var out [32]byte
+	preGrowSoftwareStack()
+	slhH256Body(&out, kPub, adrs, m1, m2)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
-// SLHTl128 evaluates the multi-block tweakable hash T_l(K_pub, ADRS, blocks) -> 16 bytes.
-func SLHTl128(kPub *[64]byte, adrs *[32]byte, blocks [][16]byte) [16]byte {
+func slhTl128Core(kPub *[64]byte, adrs *[32]byte, blocks [][16]byte) [16]byte {
 	var b [64]byte
 	var m0, mi [32]byte
 	if len(blocks) > 0 {
@@ -1202,8 +1306,22 @@ func SLHTl128(kPub *[64]byte, adrs *[32]byte, blocks [][16]byte) [16]byte {
 	return out
 }
 
-// SLHTl256 evaluates the multi-block tweakable hash T_l(K_pub, ADRS, blocks) -> 32 bytes.
-func SLHTl256(kPub *[64]byte, adrs *[32]byte, blocks [][32]byte) [32]byte {
+//go:noinline
+func slhTl128Body(out *[16]byte, kPub *[64]byte, adrs *[32]byte, blocks [][16]byte) {
+	*out = slhTl128Core(kPub, adrs, blocks)
+}
+
+// SLHTl128 evaluates the multi-block tweakable hash T_l(K_pub, ADRS, blocks) -> 16 bytes.
+func SLHTl128(kPub *[64]byte, adrs *[32]byte, blocks [][16]byte) [16]byte {
+	var out [16]byte
+	preGrowSoftwareStack()
+	slhTl128Body(&out, kPub, adrs, blocks)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
+}
+
+func slhTl256Core(kPub *[64]byte, adrs *[32]byte, blocks [][32]byte) [32]byte {
 	var b [64]byte
 	var m0 [32]byte
 	if len(blocks) > 0 {
@@ -1233,6 +1351,21 @@ func SLHTl256(kPub *[64]byte, adrs *[32]byte, blocks [][32]byte) [32]byte {
 	runtime.KeepAlive(&b)
 	runtime.KeepAlive(&m0)
 	return v
+}
+
+//go:noinline
+func slhTl256Body(out *[32]byte, kPub *[64]byte, adrs *[32]byte, blocks [][32]byte) {
+	*out = slhTl256Core(kPub, adrs, blocks)
+}
+
+// SLHTl256 evaluates the multi-block tweakable hash T_l(K_pub, ADRS, blocks) -> 32 bytes.
+func SLHTl256(kPub *[64]byte, adrs *[32]byte, blocks [][32]byte) [32]byte {
+	var out [32]byte
+	preGrowSoftwareStack()
+	slhTl256Body(&out, kPub, adrs, blocks)
+	wipeSoftwareStack()
+	clobberScratchGPRs()
+	return out
 }
 
 type slhParams struct {
@@ -1406,10 +1539,10 @@ func slhWOTSMsgNibbles(p *slhParams, m []byte, out []uint32) {
 func slhWOTSChainSingle(p *slhParams, x *[32]byte, start, steps int, pkSeed *[16]byte, kPub *[64]byte, adrs *[32]byte) [32]byte {
 	cur := *x
 	adrsLocal := *adrs
+	var m16 [16]byte
 	for s := start; s < start+steps; s++ {
 		slhSetHashAddress(&adrsLocal, uint32(s))
 		if p.n == 16 {
-			var m16 [16]byte
 			copy(m16[:], cur[0:16])
 			res16 := slhF128Core(pkSeed, kPub, &adrsLocal, &m16)
 			copy(cur[0:16], res16[:])
@@ -1419,6 +1552,10 @@ func slhWOTSChainSingle(p *slhParams, x *[32]byte, start, steps int, pkSeed *[16
 			cur = slhF256Core(kPub, &adrsLocal, &cur)
 		}
 	}
+	clear(m16[:])
+	clear(adrsLocal[:])
+	runtime.KeepAlive(&m16)
+	runtime.KeepAlive(&adrsLocal)
 	return cur
 }
 
@@ -1499,10 +1636,10 @@ func slhWOTSPKGen(p *slhParams, ws *slhWorkspace, pkSeed *[16]byte, kPub, kSK *[
 	slhSetKeyPairAddress(&wotspkADRS, slhGetKeyPairAddress(adrs))
 	var out [32]byte
 	if p.n == 16 {
-		res16 := SLHTl128(kPub, &wotspkADRS, tmp128[:p.wotsL])
+		res16 := slhTl128Core(kPub, &wotspkADRS, tmp128[:p.wotsL])
 		copy(out[0:16], res16[:])
 	} else {
-		out = SLHTl256(kPub, &wotspkADRS, tmp256[:p.wotsL])
+		out = slhTl256Core(kPub, &wotspkADRS, tmp256[:p.wotsL])
 	}
 	return out
 }
@@ -1521,10 +1658,10 @@ func slhWOTSSign(p *slhParams, m []byte, pkSeed *[16]byte, kPub, kSK *[64]byte, 
 	for i := 0; i < p.wotsL; i++ {
 		slhSetChainAddress(&skADRS, uint32(i))
 		if p.n == 16 {
-			sk16 = SLHPRF128(kSK, &skADRS)
+			sk16 = slhPRF128Core(kSK, &skADRS)
 			copy(sk[0:16], sk16[:])
 		} else {
-			sk = SLHPRF256(kSK, &skADRS)
+			sk = areion.SoEM256(kSK, &skADRS)
 		}
 		slhSetChainAddress(&chainADRS, uint32(i))
 		node = slhWOTSChainSingle(p, &sk, 0, int(msgNibbles[i]), pkSeed, kPub, &chainADRS)
@@ -1563,10 +1700,10 @@ func slhWOTSPKFromSig(p *slhParams, sig []byte, m []byte, pkSeed *[16]byte, kPub
 	slhSetKeyPairAddress(&wotspkADRS, slhGetKeyPairAddress(adrs))
 	var out [32]byte
 	if p.n == 16 {
-		res16 := SLHTl128(kPub, &wotspkADRS, tmp128[:p.wotsL])
+		res16 := slhTl128Core(kPub, &wotspkADRS, tmp128[:p.wotsL])
 		copy(out[0:16], res16[:])
 	} else {
-		out = SLHTl256(kPub, &wotspkADRS, tmp256[:p.wotsL])
+		out = slhTl256Core(kPub, &wotspkADRS, tmp256[:p.wotsL])
 	}
 	return out
 }
@@ -1702,13 +1839,13 @@ func slhFORSSign(p *slhParams, ws *slhWorkspace, md []byte, pkSeed *[16]byte, kP
 		for l := uint32(0); l < numLeaves; l++ {
 			slhSetTreeIndex(&skADRS, treeOffset+l)
 			if p.n == 16 {
-				sk16 = SLHPRF128(kSK, &skADRS)
+				sk16 = slhPRF128Core(kSK, &skADRS)
 				copy(sk[0:16], sk16[:])
 				if l == idx {
 					copy(sigOut[sigTreeOff:sigTreeOff+p.n], sk16[:])
 				}
 			} else {
-				sk = SLHPRF256(kSK, &skADRS)
+				sk = areion.SoEM256(kSK, &skADRS)
 				if l == idx {
 					copy(sigOut[sigTreeOff:sigTreeOff+p.n], sk[:])
 				}
@@ -1760,10 +1897,10 @@ func slhFORSSign(p *slhParams, ws *slhWorkspace, md []byte, pkSeed *[16]byte, kP
 	slhSetKeyPairAddress(&forspkADRS, slhGetKeyPairAddress(adrs))
 	var out [32]byte
 	if p.n == 16 {
-		res16 := SLHTl128(kPub, &forspkADRS, roots128[:p.k])
+		res16 := slhTl128Core(kPub, &forspkADRS, roots128[:p.k])
 		copy(out[0:16], res16[:])
 	} else {
-		out = SLHTl256(kPub, &forspkADRS, roots256[:p.k])
+		out = slhTl256Core(kPub, &forspkADRS, roots256[:p.k])
 	}
 	return out
 }
@@ -1823,10 +1960,10 @@ func slhFORSPKFromSig(p *slhParams, sig []byte, md []byte, pkSeed *[16]byte, kPu
 	slhSetKeyPairAddress(&forspkADRS, slhGetKeyPairAddress(adrs))
 	var out [32]byte
 	if p.n == 16 {
-		res16 := SLHTl128(kPub, &forspkADRS, roots128[:p.k])
+		res16 := slhTl128Core(kPub, &forspkADRS, roots128[:p.k])
 		copy(out[0:16], res16[:])
 	} else {
-		out = SLHTl256(kPub, &forspkADRS, roots256[:p.k])
+		out = slhTl256Core(kPub, &forspkADRS, roots256[:p.k])
 	}
 	return out
 }
@@ -2414,7 +2551,9 @@ func qsXorByteWire(out, a, b *qsByteWire) {
 }
 
 func qsAddConstByte(out, w *qsByteWire, c byte, isVerifier bool, delta *[16]byte) {
-	*out = *w
+	if out != w {
+		*out = *w
+	}
 	if !isVerifier {
 		out.val ^= c
 	} else {
@@ -2425,6 +2564,18 @@ func qsAddConstByte(out, w *qsByteWire, c byte, isVerifier bool, delta *[16]byte
 }
 
 func qsXtimeByteWire(out, w *qsByteWire) {
+	if out != w {
+		out.val = GF256Mul(w.val, 0x02)
+		out.tag[0] = w.tag[7]
+		xor16(&out.tag[1], &w.tag[0], &w.tag[7])
+		out.tag[2] = w.tag[1]
+		xor16(&out.tag[3], &w.tag[2], &w.tag[7])
+		xor16(&out.tag[4], &w.tag[3], &w.tag[7])
+		out.tag[5] = w.tag[4]
+		out.tag[6] = w.tag[5]
+		out.tag[7] = w.tag[6]
+		return
+	}
 	var r qsByteWire
 	r.val = GF256Mul(w.val, 0x02)
 	r.tag[0] = w.tag[7]
@@ -2436,6 +2587,8 @@ func qsXtimeByteWire(out, w *qsByteWire) {
 	r.tag[6] = w.tag[5]
 	r.tag[7] = w.tag[6]
 	*out = r
+	r = qsByteWire{}
+	runtime.KeepAlive(&r)
 }
 
 var qsInvShiftRowsIdx = [16]int{0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3}
@@ -2542,15 +2695,16 @@ func qsSqGF256Wire(u, x *qsByteWire) {
 	u.tag[7] = t67
 }
 
-func qsAffineInvWire(y, s *qsByteWire, isVerifier bool, delta *[16]byte) {
-	var sp qsByteWire
+func qsAffineInvWire(y, s, sp *qsByteWire, isVerifier bool, delta *[16]byte) {
 	var t [16]byte
-	qsAddConstByte(&sp, s, 0x63, isVerifier, delta)
+	qsAddConstByte(sp, s, 0x63, isVerifier, delta)
 	y.val = GF256AffineInv(s.val)
 	for b := 0; b < 8; b++ {
 		xor16(&t, &sp.tag[(b+2)%8], &sp.tag[(b+5)%8])
 		xor16(&y.tag[b], &t, &sp.tag[(b+7)%8])
 	}
+	clear(t[:])
+	runtime.KeepAlive(&t)
 }
 
 func qsReduceGF256Tags(p *[8][16]byte, d *[15][16]byte) {
@@ -2669,9 +2823,9 @@ func qsEvalBilinearConstraint(
 	p0, p1 *[8][16]byte,
 ) {
 	// Compute degree-14 unreduced tag products:
-	// On Prover: dA0[k] = XOR_{i+j=k} GF128Mul(Q(a[i]), Q(b[j])),
-	//            dA1[k] = XOR_{i+j=k} (val(a[i])*Q(b[j]) ^ val(b[j])*Q(a[i])).
-	// On Verifier: dBV[k] = XOR_{i+j=k} GF128Mul(V(a[i]), V(b[j])).
+	// On Prover: dA0[k] = XOR over (i+j=k) of GF128Mul(Q(a[i]), Q(b[j])),
+	//            dA1[k] = XOR over (i+j=k) of (val(a[i])*Q(b[j]) ^ val(b[j])*Q(a[i])).
+	// On Verifier: dBV[k] = XOR over (i+j=k) of GF128Mul(V(a[i]), V(b[j])).
 	qsMul8(d0, &a.tag, &b.tag)
 	qsReduceGF256Tags(p0, d0)
 	if !isVerifier {
@@ -2716,19 +2870,31 @@ func qsEvalBilinearConstraint(
 	}
 }
 
-func qsEvalSBoxGate(qws *qsLaneWorkspace, x, s *qsByteWire, isVerifier bool, delta, chi, a1Acc, a0OrBVAcc *[16]byte) {
+type qsGate128Scratch struct {
+	gateU, gateY, gateW, gateSP qsByteWire
+	d0, d1                      [15][16]byte
+	p0, p1                      [8][16]byte
+}
+
+func qsEvalSBoxGate(qws *qsGate128Scratch, x, s *qsByteWire, isVerifier bool, delta, chi, a1Acc, a0OrBVAcc *[16]byte) {
 	u := &qws.gateU
 	y := &qws.gateY
 	w := &qws.gateW
 	qsSqGF256Wire(u, x)
-	qsAffineInvWire(y, s, isVerifier, delta)
+	qsAffineInvWire(y, s, &qws.gateSP, isVerifier, delta)
 	qsSqGF256Wire(w, y)
 	qsEvalBilinearConstraint(u, y, x, isVerifier, delta, chi, a1Acc, a0OrBVAcc, &qws.d0, &qws.d1, &qws.p0, &qws.p1)
 	qsEvalBilinearConstraint(w, x, y, isVerifier, delta, chi, a1Acc, a0OrBVAcc, &qws.d0, &qws.d1, &qws.p0, &qws.p1)
 }
 
+type qsGate256Scratch struct {
+	gateU0, gateU1, gateY0, gateY1, gateW0, gateW1, gateSP0, gateSP1 qsByteWire
+	dLo, dHi, dMid, d1Lo, d1Hi                                       [15][16]byte
+	pLo, pHi, pMid, aSum, bSum, p1Lo, p1Hi                           [8][16]byte
+}
+
 func qsEvalBilinearConstraint256(
-	qws *qs256Workspace,
+	qws *qsGate256Scratch,
 	a0, a1, b0, b1, c0, c1 *qsByteWire,
 	isVerifier bool,
 	delta, chi, a1Acc, a0OrBVAcc *[32]byte,
@@ -2827,7 +2993,7 @@ func qsEvalBilinearConstraint256(
 }
 
 func qsEvalSBoxGate256(
-	qws *qs256Workspace,
+	qws *qsGate256Scratch,
 	x0, x1, s0, s1 *qsByteWire,
 	isVerifier bool,
 	delta, chi, a1Acc, a0OrBVAcc *[32]byte,
@@ -2840,8 +3006,8 @@ func qsEvalSBoxGate256(
 	w1 := &qws.gateW1
 	qsSqGF256Wire(u0, x0)
 	qsSqGF256Wire(u1, x1)
-	qsAffineInvWire(y0, s0, isVerifier, (*[16]byte)(delta[0:16]))
-	qsAffineInvWire(y1, s1, isVerifier, (*[16]byte)(delta[16:32]))
+	qsAffineInvWire(y0, s0, &qws.gateSP0, isVerifier, (*[16]byte)(delta[0:16]))
+	qsAffineInvWire(y1, s1, &qws.gateSP1, isVerifier, (*[16]byte)(delta[16:32]))
 	qsSqGF256Wire(w0, y0)
 	qsSqGF256Wire(w1, y1)
 	qsEvalBilinearConstraint256(qws, u0, u1, y0, y1, x0, x1, isVerifier, delta, chi, a1Acc, a0OrBVAcc)
@@ -2894,9 +3060,7 @@ type qsLaneWorkspace struct {
 	preIMC                               [16]qsByteWire
 	mcScratch                            [12]qsByteWire
 	k12Hi, k12Lo                         qsByteWire
-	gateU, gateY, gateW                  qsByteWire
-	d0, d1                               [15][16]byte
-	p0, p1                               [8][16]byte
+	gate                                 qsGate128Scratch
 }
 
 func faestEvalQuickSilverLane(
@@ -2975,7 +3139,7 @@ func faestEvalQuickSilverLane(
 
 		qsInvShiftRowsBlock(s1, aNext)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate(qws, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate(&qws.gate, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 		}
 
 		qsMixColumnsBlock(mc, aNext, &qws.mcScratch)
@@ -2986,7 +3150,7 @@ func faestEvalQuickSilverLane(
 		qsInvMixColumnsBlock(imc, t, &qws.preIMC, &qws.mcScratch)
 		qsInvShiftRowsBlock(s2, imc)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate(qws, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate(&qws.gate, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 		}
 
 		*a = *aNext
@@ -3025,7 +3189,7 @@ func faestEvalQuickSilverLane(
 
 			qsInvShiftRowsBlock(s1, aNext)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate(qws, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate(&qws.gate, &a[j], &s1[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 			}
 
 			qsMixColumnsBlock(mc, aNext, &qws.mcScratch)
@@ -3036,7 +3200,7 @@ func faestEvalQuickSilverLane(
 			qsInvMixColumnsBlock(imc, t, &qws.preIMC, &qws.mcScratch)
 			qsInvShiftRowsBlock(s2, imc)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate(qws, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate(&qws.gate, &x2[j], &s2[j], isVerifier, deltaLane, chi, &a1Acc, &a0OrBVAcc)
 			}
 
 			*a = *aNext
@@ -3050,16 +3214,14 @@ func faestEvalQuickSilverLane(
 }
 
 type qs256Workspace struct {
-	k1Wires0, k1Wires1, k2Wires0, k2Wires1             [32]qsByteWire
-	x0_0, x1_0, x0_1, x1_1                             [16]qsByteWire
-	aNext0, bNext0, s1_0, mc0, x2_0, t0, imc0, s2_0    [16]qsByteWire
-	aNext1, bNext1, s1_1, mc1, x2_1, t1, imc1, s2_1    [16]qsByteWire
-	preIMC                                             [16]qsByteWire
-	mcScratch                                          [12]qsByteWire
-	k12Hi0, k12Lo0, k12Hi1, k12Lo1                     qsByteWire
-	gateU0, gateU1, gateY0, gateY1, gateW0, gateW1     qsByteWire
-	dLo, dHi, dMid, d1Lo, d1Hi                         [15][16]byte
-	pLo, pHi, pMid, aSum, bSum, p1Lo, p1Hi             [8][16]byte
+	k1Wires0, k1Wires1, k2Wires0, k2Wires1          [32]qsByteWire
+	x0_0, x1_0, x0_1, x1_1                          [16]qsByteWire
+	aNext0, bNext0, s1_0, mc0, x2_0, t0, imc0, s2_0 [16]qsByteWire
+	aNext1, bNext1, s1_1, mc1, x2_1, t1, imc1, s2_1 [16]qsByteWire
+	preIMC                                          [16]qsByteWire
+	mcScratch                                       [12]qsByteWire
+	k12Hi0, k12Lo0, k12Hi1, k12Lo1                  qsByteWire
+	gate                                            qsGate256Scratch
 }
 
 func faestEvalQuickSilver256(
@@ -3169,7 +3331,7 @@ func faestEvalQuickSilver256(
 		qsInvShiftRowsBlock(s1_0, aNext0)
 		qsInvShiftRowsBlock(s1_1, aNext1)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate256(qws, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate256(&qws.gate, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 		}
 
 		qsMixColumnsBlock(mc0, aNext0, &qws.mcScratch)
@@ -3185,7 +3347,7 @@ func faestEvalQuickSilver256(
 		qsInvMixColumnsBlock(imc1, t1, &qws.preIMC, &qws.mcScratch)
 		qsInvShiftRowsBlock(s2_1, imc1)
 		for j := 0; j < 16; j++ {
-			qsEvalSBoxGate256(qws, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+			qsEvalSBoxGate256(&qws.gate, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 		}
 
 		*a0 = *aNext0
@@ -3240,7 +3402,7 @@ func faestEvalQuickSilver256(
 			qsInvShiftRowsBlock(s1_0, aNext0)
 			qsInvShiftRowsBlock(s1_1, aNext1)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate256(qws, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate256(&qws.gate, &a0[j], &a1[j], &s1_0[j], &s1_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 			}
 
 			qsMixColumnsBlock(mc0, aNext0, &qws.mcScratch)
@@ -3256,7 +3418,7 @@ func faestEvalQuickSilver256(
 			qsInvMixColumnsBlock(imc1, t1, &qws.preIMC, &qws.mcScratch)
 			qsInvShiftRowsBlock(s2_1, imc1)
 			for j := 0; j < 16; j++ {
-				qsEvalSBoxGate256(qws, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
+				qsEvalSBoxGate256(&qws.gate, &x2_0[j], &x2_1[j], &s2_0[j], &s2_1[j], isVerifier, delta, chi, &a1Acc, &a0OrBVAcc)
 			}
 
 			*a0 = *aNext0
@@ -3508,7 +3670,7 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 		runtime.KeepAlive(fsBuf)
 	}
 
-	// Transpose qRows into bit tags and run QuickSilver over GF(2^{8*lambda})
+	// Transpose qRows into bit tags and run QuickSilver over GF(2^(8*lambda))
 	var qsU, wPoly [32]byte
 	bitTags0 := ws.bitTagsBuf0[:8*p.lExt]
 
@@ -3559,9 +3721,9 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	// Pack signature:
 	// [0 : 32] -> salt
 	// [32 : 32 + lExt] -> dExt
-	// [32 + lExt : 32 + tau*lExt] -> c_1 .. c_{tau-1}
+	// [32 + lExt : 32 + tau*lExt] -> c_1 .. c_(tau-1)
 	// [32 + tau*lExt : 32 + tau*lExt + 8*lambda*lambda] -> sibling paths
-	// [32 + tau*lExt + 8*lambda*lambda : sigSize] -> com_{0, delta_0} .. com_{tau-2, delta_{tau-2}} || Delta
+	// [32 + tau*lExt + 8*lambda*lambda : sigSize] -> com_(0, delta_0) .. com_(tau-2, delta_(tau-2)) || Delta
 	copy(sigOut[32:32+p.lExt], dExt[0:p.lExt])
 	off := 32 + p.lExt
 	for t := 1; t < p.tau; t++ {
@@ -4066,6 +4228,26 @@ func (pub *FAESTPublicKey) Verify(msg, sig []byte) bool {
 			return false
 		}
 		return FAESTEM2Verify256f((*[64]byte)(pub.Bytes), msg, (*[30368]byte)(sig))
+	case "asura-128s":
+		if len(pub.Bytes) != FAESTAsura128PublicKeySize || len(sig) != FAESTAsura128sSigSize {
+			return false
+		}
+		return FAESTAsuraVerify128s((*[48]byte)(pub.Bytes), msg, (*[7280]byte)(sig))
+	case "asura-128f":
+		if len(pub.Bytes) != FAESTAsura128PublicKeySize || len(sig) != FAESTAsura128fSigSize {
+			return false
+		}
+		return FAESTAsuraVerify128f((*[48]byte)(pub.Bytes), msg, (*[8480]byte)(sig))
+	case "asura-256s":
+		if len(pub.Bytes) != FAESTAsura256PublicKeySize || len(sig) != FAESTAsura256sSigSize {
+			return false
+		}
+		return FAESTAsuraVerify256s((*[64]byte)(pub.Bytes), msg, (*[19872]byte)(sig))
+	case "asura-256f":
+		if len(pub.Bytes) != FAESTAsura256PublicKeySize || len(sig) != FAESTAsura256fSigSize {
+			return false
+		}
+		return FAESTAsuraVerify256f((*[64]byte)(pub.Bytes), msg, (*[22560]byte)(sig))
 	default:
 		return false
 	}
@@ -4094,48 +4276,140 @@ func (priv *FAESTPrivateKey) Sign(randReader io.Reader, digest []byte, opts cryp
 			return nil, errors.New("areionpq: invalid FAEST-128s secret key size")
 		}
 		var opt [16]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTSign128s((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "128f":
 		if len(priv.Bytes) != FAEST128SecretKeySize {
 			return nil, errors.New("areionpq: invalid FAEST-128f secret key size")
 		}
 		var opt [16]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTSign128f((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "256s":
 		if len(priv.Bytes) != FAEST256SecretKeySize {
 			return nil, errors.New("areionpq: invalid FAEST-256s secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTSign256s((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "256f":
 		if len(priv.Bytes) != FAEST256SecretKeySize {
 			return nil, errors.New("areionpq: invalid FAEST-256f secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTSign256f((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "em2-256s":
 		if len(priv.Bytes) != FAESTEM2256SecretKeySize {
 			return nil, errors.New("areionpq: invalid FAEST-EM2-256s secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTEM2Sign256s((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "em2-256f":
 		if len(priv.Bytes) != FAESTEM2256SecretKeySize {
 			return nil, errors.New("areionpq: invalid FAEST-EM2-256f secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := FAESTEM2Sign256f((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-128s":
+		if len(priv.Bytes) != FAESTAsura128SecretKeySize {
+			return nil, errors.New("areionpq: invalid FAEST-ASURA-128s secret key size")
+		}
+		var opt [16]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := FAESTAsuraSign128s((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-128f":
+		if len(priv.Bytes) != FAESTAsura128SecretKeySize {
+			return nil, errors.New("areionpq: invalid FAEST-ASURA-128f secret key size")
+		}
+		var opt [16]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := FAESTAsuraSign128f((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-256s":
+		if len(priv.Bytes) != FAESTAsura256SecretKeySize {
+			return nil, errors.New("areionpq: invalid FAEST-ASURA-256s secret key size")
+		}
+		var opt [32]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := FAESTAsuraSign256s((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-256f":
+		if len(priv.Bytes) != FAESTAsura256SecretKeySize {
+			return nil, errors.New("areionpq: invalid FAEST-ASURA-256f secret key size")
+		}
+		var opt [32]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := FAESTAsuraSign256f((*[96]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	default:
 		return nil, errors.New("areionpq: unknown FAEST variant")
@@ -4185,6 +4459,26 @@ func (pub *SLHDSAPublicKey) Verify(msg, sig []byte) bool {
 			return false
 		}
 		return SLHDSATEMVerify256f((*[64]byte)(pub.Bytes), msg, (*[49856]byte)(sig))
+	case "asura-128f":
+		if len(pub.Bytes) != SLHDSAAsura128PublicKeySize || len(sig) != SLHDSAAsura128fSigSize {
+			return false
+		}
+		return SLHDSAAsuraVerify128f((*[32]byte)(pub.Bytes), msg, (*[17088]byte)(sig))
+	case "asura-128s":
+		if len(pub.Bytes) != SLHDSAAsura128PublicKeySize || len(sig) != SLHDSAAsura128sSigSize {
+			return false
+		}
+		return SLHDSAAsuraVerify128s((*[32]byte)(pub.Bytes), msg, (*[7856]byte)(sig))
+	case "asura-256f":
+		if len(pub.Bytes) != SLHDSAAsura256PublicKeySize || len(sig) != SLHDSAAsura256fSigSize {
+			return false
+		}
+		return SLHDSAAsuraVerify256f((*[64]byte)(pub.Bytes), msg, (*[49856]byte)(sig))
+	case "asura-256s":
+		if len(pub.Bytes) != SLHDSAAsura256PublicKeySize || len(sig) != SLHDSAAsura256sSigSize {
+			return false
+		}
+		return SLHDSAAsuraVerify256s((*[64]byte)(pub.Bytes), msg, (*[29792]byte)(sig))
 	default:
 		return false
 	}
@@ -4213,40 +4507,126 @@ func (priv *SLHDSAPrivateKey) Sign(randReader io.Reader, digest []byte, opts cry
 			return nil, errors.New("areionpq: invalid SLH-DSA-128f secret key size")
 		}
 		var opt [16]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := SLHDSASign128f((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "128s":
 		if len(priv.Bytes) != SLHDSA128SecretKeySize {
 			return nil, errors.New("areionpq: invalid SLH-DSA-128s secret key size")
 		}
 		var opt [16]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := SLHDSASign128s((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "256f":
 		if len(priv.Bytes) != SLHDSA256SecretKeySize {
 			return nil, errors.New("areionpq: invalid SLH-DSA-256f secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := SLHDSASign256f((*[128]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "256s":
 		if len(priv.Bytes) != SLHDSA256SecretKeySize {
 			return nil, errors.New("areionpq: invalid SLH-DSA-256s secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := SLHDSASign256s((*[128]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	case "tem-256f":
 		if len(priv.Bytes) != SLHDSA256SecretKeySize {
 			return nil, errors.New("areionpq: invalid SLH-DSA-TEM-256f secret key size")
 		}
 		var opt [32]byte
-		_, _ = io.ReadFull(randReader, opt[:])
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
 		sig := SLHDSATEMSign256f((*[128]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-128f":
+		if len(priv.Bytes) != SLHDSAAsura128SecretKeySize {
+			return nil, errors.New("areionpq: invalid SLH-DSA-ASURA-128f secret key size")
+		}
+		var opt [16]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := SLHDSAAsuraSign128f((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-128s":
+		if len(priv.Bytes) != SLHDSAAsura128SecretKeySize {
+			return nil, errors.New("areionpq: invalid SLH-DSA-ASURA-128s secret key size")
+		}
+		var opt [16]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := SLHDSAAsuraSign128s((*[64]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-256f":
+		if len(priv.Bytes) != SLHDSAAsura256SecretKeySize {
+			return nil, errors.New("areionpq: invalid SLH-DSA-ASURA-256f secret key size")
+		}
+		var opt [32]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := SLHDSAAsuraSign256f((*[128]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
+		return sig[:], nil
+	case "asura-256s":
+		if len(priv.Bytes) != SLHDSAAsura256SecretKeySize {
+			return nil, errors.New("areionpq: invalid SLH-DSA-ASURA-256s secret key size")
+		}
+		var opt [32]byte
+		if _, err := io.ReadFull(randReader, opt[:]); err != nil {
+			clear(opt[:])
+			runtime.KeepAlive(&opt)
+			return nil, err
+		}
+		sig := SLHDSAAsuraSign256s((*[128]byte)(priv.Bytes), digest, &opt)
+		clear(opt[:])
+		runtime.KeepAlive(&opt)
 		return sig[:], nil
 	default:
 		return nil, errors.New("areionpq: unknown SLH-DSA variant")

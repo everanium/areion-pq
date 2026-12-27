@@ -428,6 +428,150 @@ func TestFusedKernelsLeaveNoSecretInFrame(t *testing.T) {
 			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(sivKey[:], sivNonce[:], sivAD[:], sivCT[:])); found {
 				t.Fatalf("[%s] TEM2SIVDecryptInPlace leaked word %#016x at offset %d", tier, word, off)
 			}
+
+			// 7. ASURA-PQ witness, SLHFAsura*, and AsuraSIV zeroization checks
+			cAsura := new([32]byte)
+			wAsura := new([352]byte)
+			wZero352 := new([352]byte)
+			tAsura := new([16]byte)
+			for i := 0; i < 16; i++ {
+				tAsura[i] = byte(0x6B + i*5)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				dispatchExtractWitnessAsura256(cAsura, wAsura, m, k1, tAsura)
+			}, res); written == 0 {
+				t.Fatalf("[%s] dispatchExtractWitnessAsura256: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], tAsura[:], cAsura[:], wAsura[:])); found {
+				t.Fatalf("[%s] dispatchExtractWitnessAsura256 leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionFrameAndRegResidue(func() {
+				ExtractWitnessAsura256(cAsura, wAsura, m, k1, tAsura)
+			}, res); written == 0 {
+				t.Fatalf("[%s] ExtractWitnessAsura256: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], tAsura[:], cAsura[:], wAsura[:])); found {
+				t.Fatalf("[%s] ExtractWitnessAsura256 leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionFrameAndRegResidue(func() {
+				if !VerifyWitnessAsura256(m, cAsura, k1, tAsura, wAsura) || VerifyWitnessAsura256(m, cAsura, k1, tAsura, wZero352) {
+					t.Errorf("[%s] VerifyWitnessAsura256 unexpected verdict", tier)
+				}
+			}, res); written == 0 {
+				t.Fatalf("[%s] VerifyWitnessAsura256: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(m[:], k1[:], tAsura[:], cAsura[:], wAsura[:])); found {
+				t.Fatalf("[%s] VerifyWitnessAsura256 leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			slhM16 := new([16]byte)
+			slhM4_16 := new([4][16]byte)
+			slhOut16 := new([16]byte)
+			slhOut4_16 := new([4][16]byte)
+			slhOut32 := new([32]byte)
+			slhOut4_32 := new([4][32]byte)
+			for i := 0; i < 16; i++ {
+				slhM16[i] = byte(0x37 + i*9)
+			}
+			for l := 0; l < 4; l++ {
+				for i := 0; i < 16; i++ {
+					slhM4_16[l][i] = byte(0x41 + l*19 + i*5)
+				}
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*slhOut16 = SLHFAsura128(tAsura, &wotsAdrs[0], slhM16)
+				*slhOut4_16 = SLHFAsura128x4(tAsura, wotsAdrs, slhM4_16)
+				*slhOut32 = SLHFAsura256(kpub1, &wotsAdrs[0], m)
+				*slhOut4_32 = SLHFAsura256x4(kpub1, wotsAdrs, wotsIn)
+			}, res); written == 0 {
+				t.Fatalf("[%s] SLHFAsura*: probe missed stack window", tier)
+			}
+			slhAsuraTargets := bytesToNonZeroWords(slhM16[:], m[:], kpub1[:], tAsura[:])
+			for l := 0; l < 4; l++ {
+				slhAsuraTargets = append(slhAsuraTargets, bytesToNonZeroWords(slhM4_16[l][:], wotsIn[l][:])...)
+			}
+			if word, off, found := scanForAreionWords(res, slhAsuraTargets); found {
+				t.Fatalf("[%s] SLHFAsura* leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			asuraSIVKey := new([64]byte)
+			asuraSIVCT := new([165]byte)
+			asuraSIVPT := new([165]byte)
+			asuraSIVDec := new([165]byte)
+			asuraSIVTag := new([32]byte)
+			for i := range asuraSIVKey {
+				asuraSIVKey[i] = byte(0x5D + i*3)
+			}
+			for i := range asuraSIVPT {
+				asuraSIVPT[i] = byte(0xA7 + i*11)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*asuraSIVTag = AsuraSIVEncryptInPlace(asuraSIVKey, sivNonce, sivAD[:], asuraSIVCT[:], asuraSIVPT[:])
+			}, res); written == 0 {
+				t.Fatalf("[%s] AsuraSIVEncryptInPlace: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(asuraSIVKey[:], sivNonce[:], sivAD[:], asuraSIVPT[:])); found {
+				t.Fatalf("[%s] AsuraSIVEncryptInPlace leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionFrameAndRegResidue(func() {
+				if !AsuraSIVDecryptInPlace(asuraSIVKey, sivNonce, sivAD[:], asuraSIVDec[:], asuraSIVCT[:], asuraSIVTag) {
+					t.Errorf("[%s] AsuraSIVDecryptInPlace failed", tier)
+				}
+			}, res); written == 0 {
+				t.Fatalf("[%s] AsuraSIVDecryptInPlace: probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(res, bytesToNonZeroWords(asuraSIVKey[:], sivNonce[:], sivAD[:], asuraSIVCT[:])); found {
+				t.Fatalf("[%s] AsuraSIVDecryptInPlace leaked word %#016x at offset %d", tier, word, off)
+			}
+
+			// 8. Standalone exported SLH-DSA-Areion tweakable hash & PRF zeroization checks
+			slhKSK := new([64]byte)
+			slhKPub := new([64]byte)
+			slhM2_16 := new([16]byte)
+			slhM2_32 := new([32]byte)
+			slhBlocks16 := make([][16]byte, 4)
+			slhBlocks32 := make([][32]byte, 4)
+			for i := 0; i < 64; i++ {
+				slhKSK[i] = byte(0x2B + i*5)
+				slhKPub[i] = byte(0x7D + i*7)
+			}
+			for i := 0; i < 16; i++ {
+				slhM2_16[i] = byte(0x59 + i*11)
+			}
+			for i := 0; i < 32; i++ {
+				slhM2_32[i] = byte(0xA3 + i*13)
+			}
+			for l := 0; l < 4; l++ {
+				slhBlocks16[l] = slhM4_16[l]
+				slhBlocks32[l] = wotsIn[l]
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*slhOut16 = SLHPRF128(slhKSK, &wotsAdrs[0])
+				*slhOut32 = SLHPRF256(slhKSK, &wotsAdrs[0])
+				*slhOut4_32 = SLHPRF256x4(slhKSK, wotsAdrs)
+				*slhOut16 = SLHF128(tAsura, slhKPub, &wotsAdrs[0], slhM16)
+				*slhOut32 = SLHF256(slhKPub, &wotsAdrs[0], m)
+				*slhOut32 = SLHFTEM256(slhKPub, &wotsAdrs[0], m)
+				*slhOut16 = SLHH128(tAsura, slhKPub, &wotsAdrs[0], slhM16, slhM2_16)
+				*slhOut32 = SLHH256(slhKPub, &wotsAdrs[0], m, slhM2_32)
+				*slhOut16 = SLHTl128(slhKPub, &wotsAdrs[0], slhBlocks16)
+				*slhOut32 = SLHTl256(slhKPub, &wotsAdrs[0], slhBlocks32)
+			}, res); written == 0 {
+				t.Fatalf("[%s] SLH*: probe missed stack window", tier)
+			}
+			slhAreionTargets := bytesToNonZeroWords(
+				slhKSK[:], slhKPub[:], tAsura[:],
+				slhM16[:], slhM2_16[:], m[:], slhM2_32[:],
+			)
+			for l := 0; l < 4; l++ {
+				slhAreionTargets = append(slhAreionTargets, bytesToNonZeroWords(slhBlocks16[l][:], slhBlocks32[l][:])...)
+			}
+			if word, off, found := scanForAreionWords(res, slhAreionTargets); found {
+				t.Fatalf("[%s] SLH* leaked word %#016x at offset %d", tier, word, off)
+			}
 		})
 	}
 }
@@ -554,11 +698,34 @@ func TestFreshGoroutineStackNoSplitDuringWipe(t *testing.T) {
 		checkFreshGoroutine(t, tier, "SLHDSASign128f", func() {
 			_ = SLHDSASign128f(&sSK128, ad, &fOpt128)
 		})
+		var asuraSIVKey64 [64]byte
+		asuraSIVKey64[0] = 0x88
+		asuraCT, asuraTag := AsuraSIVEncrypt(&asuraSIVKey64, &nonce, ad, pt)
+		checkFreshGoroutine(t, tier, "AsuraSIVEncrypt", func() {
+			_, _ = AsuraSIVEncrypt(&asuraSIVKey64, &nonce, ad, pt)
+		})
+		checkFreshGoroutine(t, tier, "AsuraSIVDecrypt", func() {
+			_, _ = AsuraSIVDecrypt(&asuraSIVKey64, &nonce, ad, asuraCT, &asuraTag)
+		})
+		_, fAsuraSK128 := FAESTAsuraKeygen128f(&fSeed128)
+		checkFreshGoroutine(t, tier, "FAESTAsuraSign128f", func() {
+			_ = FAESTAsuraSign128f(&fAsuraSK128, ad, &fOpt128)
+		})
+		_, sAsuraSK128 := SLHDSAAsuraKeygen128f(&sSeed128)
+		checkFreshGoroutine(t, tier, "SLHDSAAsuraSign128f", func() {
+			_ = SLHDSAAsuraSign128f(&sAsuraSK128, ad, &fOpt128)
+		})
 		if tier == "purego" {
 			checkFreshGoroutine(t, tier, "ExtractWitness256", func() {
 				var c [32]byte
 				var w [288]byte
 				ExtractWitness256(&c, &w, &m, &k1, &k2)
+			})
+			checkFreshGoroutine(t, tier, "ExtractWitnessAsura256", func() {
+				var c [32]byte
+				var w [352]byte
+				var tw [16]byte
+				ExtractWitnessAsura256(&c, &w, &m, &k1, &tw)
 			})
 			checkFreshGoroutine(t, tier, "ExtractWitnessEM2_256", func() {
 				var c [32]byte
@@ -586,6 +753,213 @@ func areionDeepResidueGrow(depth, i int) byte {
 		pad[0] ^= areionDeepResidueGrow(depth-1, i)
 	}
 	return pad[(i+1)%len(pad)]
+}
+
+//go:noinline
+func leakyDeepQSWireFrame(depth int, pat, canaryTag *[16]byte, i int) uint64 {
+	var pad [16 << 10]byte
+	var wires [16]qsByteWire
+	if depth > 1 {
+		pad[0] = byte(leakyDeepQSWireFrame(depth-1, pat, canaryTag, i))
+	} else {
+		for k := 0; k < 16; k++ {
+			wires[k].val = pat[k]
+		}
+		wires[3].tag[5] = *canaryTag
+	}
+	areionPQSink = uint64(wires[i&15].val) ^ uint64(wires[3].tag[5][0]) ^ uint64(pad[0])
+	runtime.KeepAlive(&wires)
+	return areionPQSink
+}
+
+func deepWordsToRawStackBytes(window []uint64, raw []byte) {
+	n := len(window)
+	for k := 0; k < n; k++ {
+		*(*uint64)(unsafe.Pointer(&raw[8*k])) = window[n-1-k]
+	}
+}
+
+func scanForStridedWireVals(raw []byte, patterns [][16]byte) (int, int, bool) {
+	const stride = int(unsafe.Sizeof(qsByteWire{}))
+	limit := len(raw) - 15*stride
+	for off := 0; off < limit; off++ {
+		b0 := raw[off]
+		b1 := raw[off+stride]
+		if (b0 == 0x5A && b1 == 0x5A) || (b0 == 0x00 && b1 == 0x00) {
+			continue
+		}
+		for pIdx := range patterns {
+			pat := &patterns[pIdx]
+			if b0 != pat[0] || b1 != pat[1] {
+				continue
+			}
+			match := true
+			for k := 2; k < 16; k++ {
+				if raw[off+k*stride] != pat[k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return pIdx, off, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func scanForUnalignedVOLETags(raw []byte, tags [][16]byte) ([16]byte, int, bool) {
+	limit := len(raw) - 16
+	for off := 0; off <= limit; off++ {
+		b0 := raw[off]
+		b1 := raw[off+1]
+		if (b0 == 0x5A && b1 == 0x5A) || (b0 == 0x00 && b1 == 0x00) {
+			continue
+		}
+		for tIdx := range tags {
+			tag := &tags[tIdx]
+			if b0 != tag[0] || b1 != tag[1] {
+				continue
+			}
+			match := true
+			for k := 2; k < 16; k++ {
+				if raw[off+k] != tag[k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return *tag, off, true
+			}
+		}
+	}
+	return [16]byte{}, 0, false
+}
+
+func isNonTrivialTag16(tag *[16]byte) bool {
+	allZero := true
+	all5A := true
+	for _, b := range tag {
+		if b != 0 {
+			allZero = false
+		}
+		if b != 0x5A {
+			all5A = false
+		}
+	}
+	return !allZero && !all5A
+}
+
+func deriveAsuraQSWireTargets(p *faestParams, sk, msg, optRand []byte) ([][16]byte, [][16]byte, []uint64) {
+	var k32, pSeed, cPub [32]byte
+	var wDummy [352]byte
+	if p.kBytes == 16 {
+		asuraPadKey128(&k32, (*[16]byte)(sk[0:16]))
+		copy(pSeed[0:16], sk[16:32])
+		copy(pSeed[16:32], sk[16:32])
+	} else {
+		copy(k32[:], sk[0:32])
+		copy(pSeed[:], sk[32:64])
+	}
+	tweak16, mPub := faestAsuraDeriveTM(&pSeed)
+	ExtractWitnessAsura256(&cPub, &wDummy, &mPub, &k32, &tweak16)
+
+	skPrefixLen := 2 * p.kBytes
+	canonSKLen := skPrefixLen + 32
+	seedCtx := make([]byte, canonSKLen+p.lambda+len(msg))
+	copy(seedCtx[0:skPrefixLen], sk[0:skPrefixLen])
+	copy(seedCtx[skPrefixLen:canonSKLen], cPub[:])
+	copy(seedCtx[canonSKLen:canonSKLen+p.lambda], optRand[0:p.lambda])
+	copy(seedCtx[canonSKLen+p.lambda:], msg)
+
+	rootBuf := make([]byte, 32+p.tau*p.lambda)
+	kdfExpandBody(seedCtx, []byte("FAEST-ASURA-ROOT"), rootBuf)
+	var salt [32]byte
+	copy(salt[:], rootBuf[0:32])
+
+	var qKeyRows [128][32]byte
+	curNodes := make([]byte, 1024*p.lambda)
+	nextNodes := make([]byte, 1024*p.lambda)
+	rowJ := make([]byte, p.lExt)
+	comJ := make([]byte, p.lambda)
+	bitOff := 0
+	for t := 0; t < p.tau && bitOff < 128; t++ {
+		dt := p.depths[t]
+		nt := 1 << dt
+		copy(curNodes[0:p.lambda], rootBuf[32+t*p.lambda:32+(t+1)*p.lambda])
+		for lvl := 0; lvl < dt; lvl++ {
+			numNodes := 1 << lvl
+			for idx := 0; idx < numNodes; idx++ {
+				s := curNodes[idx*p.lambda : (idx+1)*p.lambda]
+				c0 := nextNodes[(2*idx)*p.lambda : (2*idx+1)*p.lambda]
+				c1 := nextNodes[(2*idx+1)*p.lambda : (2*idx+2)*p.lambda]
+				faestExpandNode(p.lambda, &salt, t, lvl, idx, s, c0, c1)
+			}
+			copy(curNodes[0:(2*numNodes)*p.lambda], nextNodes[0:(2*numNodes)*p.lambda])
+		}
+		for j := 0; j < nt; j++ {
+			sLeaf := curNodes[j*p.lambda : (j+1)*p.lambda]
+			faestExpandLeaf(p.lambda, p.lExt, &salt, t, j, sLeaf, rowJ, comJ)
+			for b := 0; b < dt && bitOff+b < 128; b++ {
+				if ((j >> b) & 1) != 0 {
+					for bi := 0; bi < p.kBytes; bi++ {
+						qKeyRows[bitOff+b][bi] ^= rowJ[bi]
+					}
+				}
+			}
+		}
+		bitOff += dt
+	}
+
+	var kWires, nextWires [32]qsByteWire
+	for bi := 0; bi < p.kBytes; bi++ {
+		kWires[bi].val = sk[bi]
+		for bit := 0; bit < 8; bit++ {
+			var tag [16]byte
+			for tb := 0; tb < 128; tb++ {
+				if ((qKeyRows[tb][bi] >> bit) & 1) != 0 {
+					tag[tb>>3] |= 1 << (uint(tb) & 7)
+				}
+			}
+			kWires[bi].tag[bit] = tag
+		}
+	}
+	if p.kBytes == 16 {
+		for j := 0; j < 16; j++ {
+			kWires[16+j] = kWires[(j+5)&15]
+		}
+	}
+
+	valPatterns := make([][16]byte, 0, 26)
+	voleTags := make([][16]byte, 0, 64)
+	var rkFlat [13 * 32]byte
+	for s := 0; s < 13; s++ {
+		var p0, p1 [16]byte
+		for j := 0; j < 16; j++ {
+			p0[j] = kWires[j].val
+			p1[j] = kWires[16+j].val
+			rkFlat[32*s+j] = kWires[j].val
+			rkFlat[32*s+16+j] = kWires[16+j].val
+		}
+		valPatterns = append(valPatterns, p0, p1)
+		if s == 0 || s == 1 || s == 2 || s == 5 || s == 8 || s == 11 || s == 12 {
+			for j := 0; j < 32 && len(voleTags) < 64; j += 3 {
+				tag := kWires[j].tag[(s+j)&7]
+				if isNonTrivialTag16(&tag) {
+					voleTags = append(voleTags, tag)
+				}
+			}
+		}
+		if s < 12 {
+			qsAsuraKappaWires(&kWires, &nextWires)
+		}
+	}
+	rkWords := bytesToNonZeroWords(rkFlat[:])
+	clear(kWires[:])
+	clear(nextWires[:])
+	clear(qKeyRows[:])
+	clear(rkFlat[:])
+	return valPatterns, voleTags, rkWords
 }
 
 //go:noinline
@@ -660,6 +1034,7 @@ func TestDeepSignatureStackAndRegZeroization(t *testing.T) {
 	}
 
 	deepRes := make([]uint64, areionDeepStackWords)
+	deepRaw := make([]byte, areionDeepResidueWindow)
 	regRes := new([areionTotalWords]uint64)
 
 	t.Run("NegativeControl_DeepStack", func(t *testing.T) {
@@ -673,6 +1048,28 @@ func TestDeepSignatureStackAndRegZeroization(t *testing.T) {
 		}
 		if _, _, found := scanForAreionDeepWords(deepRes, []uint64{canary}); !found {
 			t.Fatal("deep negative control failed: 200 KiB deep stack canary was not detected")
+		}
+	})
+
+	t.Run("NegativeControl_DeepQuickSilverWire", func(t *testing.T) {
+		var pat, tag [16]byte
+		for i := 0; i < 16; i++ {
+			pat[i] = byte(0xA3 + i*13)
+			tag[i] = byte(0x3C ^ (i*19 + 7))
+		}
+		written := captureAreionDeepStackResidue(func() {
+			_ = leakyDeepQSWireFrame(8, &pat, &tag, 0)
+		}, deepRes)
+		runtime.KeepAlive(areionPQSink)
+		if written == 0 {
+			t.Fatal("deep QuickSilver wire negative control failed: probe missed 512 KiB stack window")
+		}
+		deepWordsToRawStackBytes(deepRes, deepRaw)
+		if _, _, found := scanForStridedWireVals(deepRaw, [][16]byte{pat}); !found {
+			t.Fatal("deep QuickSilver wire negative control failed: strided .val bytes were not detected")
+		}
+		if _, _, found := scanForUnalignedVOLETags(deepRaw, [][16]byte{tag}); !found {
+			t.Fatal("deep QuickSilver wire negative control failed: unaligned VOLE .tag bytes were not detected")
 		}
 	})
 
@@ -735,9 +1132,31 @@ func TestDeepSignatureStackAndRegZeroization(t *testing.T) {
 	_, sKSK128 := SLHExpandSeed128((*[16]byte)(sSeed48[32:48]), (*[16]byte)(sSeed48[0:16]))
 	slh128Targets := bytesToNonZeroWords(sSeed48[0:32], sKSK128[:])
 
+	// Prepare FAEST-ASURA-128f, FAEST-ASURA-256f, and SLH-DSA-ASURA-128f secret targets
+	_, fAsuraSK128 := FAESTAsuraKeygen128f(fSeed128)
+	var k32Asura128 [32]byte
+	var wAsura128 [352]byte
+	asuraPadKey128(&k32Asura128, (*[16]byte)(fAsuraSK128[0:16]))
+	twAsura128, mAsura128 := faestAsuraDeriveTM(&pSeed128)
+	ExtractWitnessAsura256(&cDummy, &wAsura128, &mAsura128, &k32Asura128, &twAsura128)
+	asura128ValPats, asura128VOLETags, asura128RKWords := deriveAsuraQSWireTargets(&faestAsuraParams128f, fAsuraSK128[:], msg, fOpt128[:])
+	faestAsura128Targets := append(bytesToNonZeroWords(fSeed128[0:16], k32Asura128[:], wAsura128[:]), asura128RKWords...)
+
+	_, fAsuraSK256 := FAESTAsuraKeygen256f(fSeed256)
+	var wAsura256 [352]byte
+	twAsura256, mAsura256 := faestAsuraDeriveTM(&pSeed256)
+	ExtractWitnessAsura256(&cDummy, &wAsura256, &mAsura256, &k32_256, &twAsura256)
+	asura256ValPats, asura256VOLETags, asura256RKWords := deriveAsuraQSWireTargets(&faestAsuraParams256f, fAsuraSK256[:], msg, fOpt256[:])
+	faestAsura256Targets := append(bytesToNonZeroWords(fSeed256[0:32], wAsura256[:]), asura256RKWords...)
+
+	_, sAsuraSK128 := SLHDSAAsuraKeygen128f(sSeed48)
+
 	sig128Out := new([FAEST128fSigSize]byte)
 	sigEM2Out := new([FAESTEM2256fSigSize]byte)
 	sigSLHOut := new([SLHDSA128fSigSize]byte)
+	sigAsura128Out := new([FAESTAsura128fSigSize]byte)
+	sigAsura256Out := new([FAESTAsura256fSigSize]byte)
+	sigSLHAsuraOut := new([SLHDSAAsura128fSigSize]byte)
 
 	for _, tier := range tiersToTest {
 		t.Run("tier="+tier, func(t *testing.T) {
@@ -794,6 +1213,71 @@ func TestDeepSignatureStackAndRegZeroization(t *testing.T) {
 			}
 			if word, off, found := scanForAreionWords(regRes, slh128Targets); found {
 				t.Fatalf("[%s] SLHDSASign128f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sigAsura128Out = FAESTAsuraSign128f(&fAsuraSK128, msg, fOpt128)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] FAESTAsuraSign128f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, faestAsura128Targets); found {
+				t.Fatalf("[%s] FAESTAsuraSign128f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			deepWordsToRawStackBytes(deepRes, deepRaw)
+			if pIdx, off, found := scanForStridedWireVals(deepRaw, asura128ValPats); found {
+				t.Fatalf("[%s] FAESTAsuraSign128f leaked strided QuickSilver .val pattern #%d at byte offset %d", tier, pIdx, off)
+			}
+			if _, off, found := scanForUnalignedVOLETags(deepRaw, asura128VOLETags); found {
+				t.Fatalf("[%s] FAESTAsuraSign128f leaked QuickSilver VOLE .tag at byte offset %d", tier, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sigAsura128Out = FAESTAsuraSign128f(&fAsuraSK128, msg, fOpt128)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] FAESTAsuraSign128f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, faestAsura128Targets); found {
+				t.Fatalf("[%s] FAESTAsuraSign128f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sigAsura256Out = FAESTAsuraSign256f(&fAsuraSK256, msg, fOpt256)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] FAESTAsuraSign256f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, faestAsura256Targets); found {
+				t.Fatalf("[%s] FAESTAsuraSign256f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			deepWordsToRawStackBytes(deepRes, deepRaw)
+			if pIdx, off, found := scanForStridedWireVals(deepRaw, asura256ValPats); found {
+				t.Fatalf("[%s] FAESTAsuraSign256f leaked strided QuickSilver .val pattern #%d at byte offset %d", tier, pIdx, off)
+			}
+			if _, off, found := scanForUnalignedVOLETags(deepRaw, asura256VOLETags); found {
+				t.Fatalf("[%s] FAESTAsuraSign256f leaked QuickSilver VOLE .tag at byte offset %d", tier, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sigAsura256Out = FAESTAsuraSign256f(&fAsuraSK256, msg, fOpt256)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] FAESTAsuraSign256f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, faestAsura256Targets); found {
+				t.Fatalf("[%s] FAESTAsuraSign256f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
+			}
+
+			if written := captureAreionDeepStackResidue(func() {
+				*sigSLHAsuraOut = SLHDSAAsuraSign128f(&sAsuraSK128, msg, fOpt128)
+			}, deepRes); written == 0 {
+				t.Fatalf("[%s] SLHDSAAsuraSign128f: deep probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionDeepWords(deepRes, slh128Targets); found {
+				t.Fatalf("[%s] SLHDSAAsuraSign128f leaked secret word %#016x in 512 KiB stack at offset %d", tier, word, off)
+			}
+			if written := captureAreionFrameAndRegResidue(func() {
+				*sigSLHAsuraOut = SLHDSAAsuraSign128f(&sAsuraSK128, msg, fOpt128)
+			}, regRes); written == 0 {
+				t.Fatalf("[%s] SLHDSAAsuraSign128f: reg probe missed stack window", tier)
+			}
+			if word, off, found := scanForAreionWords(regRes, slh128Targets); found {
+				t.Fatalf("[%s] SLHDSAAsuraSign128f leaked secret word %#016x in frame/regs at offset %d", tier, word, off)
 			}
 		})
 	}
