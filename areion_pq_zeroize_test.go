@@ -873,7 +873,7 @@ func deriveAsuraQSWireTargets(p *faestParams, sk, msg, optRand []byte) ([][16]by
 	copy(seedCtx[canonSKLen+p.lambda:], msg)
 
 	rootBuf := make([]byte, 32+p.tau*p.lambda)
-	kdfExpandBody(seedCtx, []byte("FAEST-ASURA-ROOT"), rootBuf)
+	kdfExpandBody(seedCtx, []byte(p.rootDom), rootBuf)
 	var salt [32]byte
 	copy(salt[:], rootBuf[0:32])
 

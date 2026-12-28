@@ -21,10 +21,10 @@ Verifies:
        (Y = 0) for each X != 0x00, totaling 255 false accepts (X != 0, 0x63).
      - Naive X * Y ^ 1 == 0 fails completeness on (X = 0x00, S = 0x63).
   5. QuickSilver VOLE Homomorphic Gate Identity over GF(2^128) (x^128 + x^7 +
-     x^2 + x + 1, 0x87) and GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + alpha)
-     (alpha = 0x87): B_V == A0 ^ (A1 * Delta) holds for 256 / 256 valid
-     pairs and fails with B_V ^ A0 ^ (A1 * Delta) == C_bit * Delta^2 != 0 on
-     invalid pairs.
+     x^2 + x + 1, 0x87) and GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127)
+     (alpha = x^127, Tr(x^127) = 1): B_V == A0 ^ (A1 * Delta) holds for
+     256 / 256 valid pairs and fails with B_V ^ A0 ^ (A1 * Delta) ==
+     C_bit * Delta^2 != 0 on invalid pairs.
 """
 
 import random
@@ -177,19 +177,87 @@ def gf128_mul(a: int, b: int) -> int:
 
 
 MASK_128 = (1 << 128) - 1
+ALPHA_GF256 = 1 << 127
+
+
+def gf128_trace(a: int) -> int:
+    """Absolute trace Tr_(GF(2^128)/GF(2))(a) = XOR(a^(2^i) for i = 0..127)."""
+    tr = 0
+    cur = a
+    for _ in range(128):
+        tr ^= cur
+        cur = gf128_mul(cur, cur)
+    return tr
+
+
+def gf128_inv(a: int) -> int:
+    """Multiplicative inverse a^(2^128 - 2) in GF(2^128)."""
+    if a == 0:
+        return 0
+    sq = gf128_mul(a, a)
+    acc = sq
+    for _ in range(1, 127):
+        sq = gf128_mul(sq, sq)
+        acc = gf128_mul(acc, sq)
+    return acc
 
 
 def gf256_field_mul(a: int, b: int) -> int:
-    """Karatsuba multiplication in GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + alpha), alpha = 0x87."""
+    """Karatsuba multiplication in GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127), alpha = x^127."""
     a0, a1 = a & MASK_128, (a >> 128) & MASK_128
     b0, b1 = b & MASK_128, (b >> 128) & MASK_128
     p0 = gf128_mul(a0, b0)
     p1 = gf128_mul(a1, b1)
     mid = gf128_mul(a0 ^ a1, b0 ^ b1)
-    p1_alpha = gf128_mul(p1, 0x87)
+    p1_alpha = gf128_mul(p1, ALPHA_GF256)
     c0 = p0 ^ p1_alpha
     c1 = mid ^ p0
     return c0 | (c1 << 128)
+
+
+def verify_gf256_irreducibility(trials: int = 1000) -> int:
+    """Rabin / Frobenius irreducibility and Galois norm invertibility check for GF(2^256)."""
+    assert gf128_trace(ALPHA_GF256) == 1, "Tr(x^127) must equal 1"
+    y = 1 << 128
+    assert (gf256_field_mul(y, y) ^ y) == ALPHA_GF256, "Y^2 ^ Y != x^127"
+
+    frob = y
+    for _ in range(128):
+        frob = gf256_field_mul(frob, frob)
+    assert frob == (y ^ 1), "Frobenius conjugate Y^(2^128) != Y ^ 1"
+
+    frob2 = frob
+    for _ in range(128):
+        frob2 = gf256_field_mul(frob2, frob2)
+    assert frob2 == y, "Frobenius closure Y^(2^256) != Y"
+
+    rng = random.Random(0x47463235)
+    boundary = [
+        (0xE5DA5595EE970B88929959AE766BF512, 1),
+        (0, 1),
+        (1, 1),
+        (ALPHA_GF256, 1),
+        (1, ALPHA_GF256),
+    ]
+    passed = 0
+    for idx in range(trials):
+        if idx < len(boundary):
+            a0, a1 = boundary[idx]
+        elif idx % 2 == 0:
+            a0, a1 = rng.getrandbits(128), 1
+        else:
+            a0, a1 = rng.getrandbits(128), rng.getrandbits(128)
+            if a0 == 0 and a1 == 0:
+                a1 = 1
+        z = a0 | (a1 << 128)
+        norm = gf128_mul(a0, a0) ^ gf128_mul(a0, a1) ^ gf128_mul(ALPHA_GF256, gf128_mul(a1, a1))
+        if norm == 0:
+            continue
+        norm_inv = gf128_inv(norm)
+        z_inv = gf128_mul(a0 ^ a1, norm_inv) | (gf128_mul(a1, norm_inv) << 128)
+        if gf256_field_mul(z, z_inv) == 1 and (z == 1 or gf256_field_mul(z, z ^ 1) != 0):
+            passed += 1
+    return passed
 
 
 def verify_vole_quicksilver_gate(bits_width: int = 128) -> tuple[int, int]:
@@ -368,6 +436,7 @@ def main() -> None:
                     if x != 0x00 and s == 0x63:
                         c2_spurious_per_nonzero_x += 1
 
+    gf256_irred_ok = verify_gf256_irreducibility(1000)
     vole_valid_ok, vole_invalid_rej = verify_vole_quicksilver_gate(128)
     vole256_valid_ok, vole256_invalid_rej = verify_vole_quicksilver_gate(256)
 
@@ -387,6 +456,7 @@ def main() -> None:
     print(f"Valid pairs satisfying B_V == A0 ^ A1*Delta:   {vole_valid_ok} / 256")
     print(f"Random invalid pairs rejected (err = C*Delta^2):{vole_invalid_rej} / 1000")
     print("--- QuickSilver GF(2^256) VOLE Homomorphic Gate Identity ---")
+    print(f"GF(2^256) irreducibility (Tr(x^127)=1, norm!=0):{gf256_irred_ok} / 1000 (Y^(2^128) == Y ^ 1)")
     print(f"Valid pairs satisfying B_V == A0 ^ A1*Delta:   {vole256_valid_ok} / 256")
     print(f"Random invalid pairs rejected (err = C*Delta^2):{vole256_invalid_rej} / 1000")
 
@@ -397,6 +467,7 @@ def main() -> None:
     assert invalid_pass_both == 0
     assert invalid_pass_c1_only == 255 and c1_spurious_at_x0 == 255
     assert invalid_pass_c2_only == 255 and c2_spurious_per_nonzero_x == 255
+    assert gf256_irred_ok == 1000
     assert vole_valid_ok == 256
     assert vole_invalid_rej == 1000
     assert vole256_valid_ok == 256

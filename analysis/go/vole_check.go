@@ -66,7 +66,7 @@ func gf256Xor(a, b *[32]byte) (out [32]byte) {
 	return out
 }
 
-// gf256FieldMulRef multiplies two elements in GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + alpha) (alpha = 0x87).
+// gf256FieldMulRef multiplies two elements in GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127) (alpha = x^127, Tr(x^127) = 1).
 func gf256FieldMulRef(a, b *[32]byte) (out [32]byte) {
 	var a0, a1, b0, b1 [16]byte
 	copy(a0[:], a[0:16])
@@ -80,7 +80,7 @@ func gf256FieldMulRef(a, b *[32]byte) (out [32]byte) {
 	p1 := gf128MulRef(&a1, &b1)
 	pMid := gf128MulRef(&aSum, &bSum)
 
-	alpha := [16]byte{0x87}
+	alpha := [16]byte{15: 0x80}
 	p1Alpha := gf128MulRef(&p1, &alpha)
 	c0 := gf128Xor(&p0, &p1Alpha)
 	c1 := gf128Xor(&pMid, &p0)
@@ -310,7 +310,7 @@ func qsEvalBilinear256Ref(
 	rLo := qsReduceDeg14(&dLo)
 	rHi := qsReduceDeg14(&dHi)
 	rMid := qsReduceDeg14(&dMid)
-	alpha := [16]byte{0x87}
+	alpha := [16]byte{15: 0x80}
 
 	if !isVerifier {
 		var d1Lo, d1Hi [15][16]byte
@@ -587,7 +587,96 @@ func runVOLECheck(quick bool) {
 	}
 	rng := rand.New(rand.NewPCG(0x701E128, 0x517AEAD))
 
-	// 1. GF(2^128) & GF(2^256) field axioms & orthomorphism difference check
+	// 1. GF(2^128) & GF(2^256) field axioms, irreducibility, invertibility & orthomorphism difference check
+	var alpha128, one128, trAlpha [16]byte
+	alpha128[15] = 0x80 // x^127
+	one128[0] = 0x01
+	curAlpha := alpha128
+	for i := 0; i < 128; i++ {
+		trAlpha = gf128Xor(&trAlpha, &curAlpha)
+		curAlpha = gf128MulRef(&curAlpha, &curAlpha)
+	}
+	if trAlpha != one128 || curAlpha != alpha128 {
+		panic("GF(2^128) trace check failed: Tr(x^127) != 1")
+	}
+
+	var one256, y256, yPlusOne256, alpha256 [32]byte
+	one256[0] = 0x01
+	y256[16] = 0x01
+	yPlusOne256[0] = 0x01
+	yPlusOne256[16] = 0x01
+	alpha256[15] = 0x80
+	ySq := gf256FieldMulRef(&y256, &y256)
+	if gf256Xor(&ySq, &y256) != alpha256 {
+		panic("GF(2^256) defining relation Y^2 ^ Y == x^127 failed")
+	}
+	frobY := y256
+	for i := 0; i < 128; i++ {
+		frobY = gf256FieldMulRef(&frobY, &frobY)
+	}
+	if frobY != yPlusOne256 {
+		panic("GF(2^256) Frobenius conjugate check failed: Y^(2^128) != Y ^ 1")
+	}
+	frobY2 := frobY
+	for i := 0; i < 128; i++ {
+		frobY2 = gf256FieldMulRef(&frobY2, &frobY2)
+	}
+	if frobY2 != y256 {
+		panic("GF(2^256) Frobenius closure check failed: Y^(2^256) != Y")
+	}
+
+	gf128InvRef := func(x *[16]byte) [16]byte {
+		sq := gf128MulRef(x, x)
+		acc := sq
+		for i := 1; i < 127; i++ {
+			sq = gf128MulRef(&sq, &sq)
+			acc = gf128MulRef(&acc, &sq)
+		}
+		return acc
+	}
+	verifyGF256Invertible := func(z *[32]byte) bool {
+		var z0, z1 [16]byte
+		copy(z0[:], z[0:16])
+		copy(z1[:], z[16:32])
+		z0Sq := gf128MulRef(&z0, &z0)
+		z0z1 := gf128MulRef(&z0, &z1)
+		z1Sq := gf128MulRef(&z1, &z1)
+		alphaZ1Sq := gf128MulRef(&alpha128, &z1Sq)
+		t := gf128Xor(&z0Sq, &z0z1)
+		norm := gf128Xor(&t, &alphaZ1Sq)
+		if norm == ([16]byte{}) {
+			return false
+		}
+		normInv := gf128InvRef(&norm)
+		conj0 := gf128Xor(&z0, &z1)
+		inv0 := gf128MulRef(&conj0, &normInv)
+		inv1 := gf128MulRef(&z1, &normInv)
+		var inv [32]byte
+		copy(inv[0:16], inv0[:])
+		copy(inv[16:32], inv1[:])
+		if gf256FieldMulRef(z, &inv) != one256 || areionpq.GF256FieldMul(z, &inv) != one256 {
+			return false
+		}
+		if *z != one256 {
+			zXorOne := *z
+			zXorOne[0] ^= 0x01
+			if gf256FieldMulRef(z, &zXorOne) == ([32]byte{}) {
+				return false
+			}
+		}
+		return true
+	}
+
+	var zBoundary [32]byte
+	binary.LittleEndian.PutUint64(zBoundary[0:8], 0x929959ae766bf512)
+	binary.LittleEndian.PutUint64(zBoundary[8:16], 0xe5da5595ee970b88)
+	zBoundary[16] = 0x01
+	if !verifyGF256Invertible(&zBoundary) || !verifyGF256Invertible(&y256) || !verifyGF256Invertible(&yPlusOne256) {
+		panic("GF(2^256) boundary element norm/inverse verification failed")
+	}
+
+	invRng := rand.New(rand.NewPCG(0x47463235, 0x49525245))
+	field256InvPass := 0
 	fieldPass := 0
 	field256Pass := 0
 	orthoPass := 0
@@ -641,8 +730,26 @@ func runVOLECheck(quick bool) {
 		sqA256 := gf256FieldMulRef(&a256, &a256)
 		sqB256 := gf256FieldMulRef(&b256, &b256)
 		sqSum256 := gf256Xor(&sqA256, &sqB256)
-		if ab256 == ba256 && a_bc256 == ab_ac256 && sqApb256 == sqSum256 {
+		// Associativity & norm invertibility over GF(2^256)
+		ab_c256 := gf256FieldMulRef(&ab256, &c256)
+		bMulC256 := gf256FieldMulRef(&b256, &c256)
+		aMulBC256 := gf256FieldMulRef(&a256, &bMulC256)
+		if ab256 == ba256 && ab_c256 == aMulBC256 && a_bc256 == ab_ac256 && sqApb256 == sqSum256 {
 			field256Pass++
+		}
+		var zTest [32]byte
+		for j := 0; j < 32; j++ {
+			zTest[j] = byte(invRng.Uint32())
+		}
+		if i%2 == 0 {
+			clear(zTest[16:32])
+			zTest[16] = 0x01
+		}
+		if zTest == ([32]byte{}) {
+			zTest[16] = 0x01
+		}
+		if verifyGF256Invertible(&zTest) {
+			field256InvPass++
 		}
 
 		// Orthomorphism difference: L(dk) != 0 and (I ^ L)(dk) != 0
@@ -1015,6 +1122,7 @@ func runVOLECheck(quick bool) {
 	fmt.Println("=== Go Empirical VOLE / QuickSilver, TEM2-SIV & ASURA-SIV Audit ===")
 	fmt.Printf("GF(2^128) field axioms (comm/assoc/dist/Frob):    %d / %d PASS\n", fieldPass, nField)
 	fmt.Printf("GF(2^256) field axioms (comm/assoc/dist/Frob):    %d / %d PASS\n", field256Pass, nField)
+	fmt.Printf("GF(2^256) irreducibility & norm invertibility:    %d / %d PASS (Tr(x^127)=1, Y^(2^128)=Y^1)\n", field256InvPass, nField)
 	fmt.Printf("Orthomorphism difference non-degeneracy:          %d / %d PASS\n", orthoPass, nField)
 	fmt.Printf("QuickSilver GF(2^128) 32-S-box VOLE check:        %d / %d PASS\n", qsValidPass, nQS)
 	fmt.Printf("QuickSilver GF(2^128) 1-bit corruption rejection: %d / %d (100.0%%)\n", qsCorruptRej, nQS)
@@ -1031,7 +1139,7 @@ func runVOLECheck(quick bool) {
 		asuraCTBitRejects, len(asuraCT)*8, asuraCTBitZeroed, len(asuraCT)*8)
 	fmt.Printf("ASURA-SIV 1-bit tag forgery rejections:           %d / 256 (100.0%%)\n", asuraTagBitRejects)
 
-	if fieldPass != nField || field256Pass != nField || orthoPass != nField ||
+	if fieldPass != nField || field256Pass != nField || field256InvPass != nField || orthoPass != nField ||
 		qsValidPass != nQS || qsCorruptRej != nQS || qs256ValidPass != nQS || qs256CorruptRej != nQS ||
 		math.Abs(stSIV.meanHW-0.5) > 0.006 || ctBitRejects != len(ct)*8 || ctBitZeroed != len(ct)*8 || tagBitRejects != 256 ||
 		math.Abs(stAsuraSIV.meanHW-0.5) > 0.006 || asuraCTBitRejects != len(asuraCT)*8 || asuraCTBitZeroed != len(asuraCT)*8 || asuraTagBitRejects != 256 {

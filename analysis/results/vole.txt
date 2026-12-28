@@ -2,6 +2,7 @@ $ python3 analysis/run.py vole
 === Go Empirical VOLE / QuickSilver, TEM2-SIV & ASURA-SIV Audit ===
 GF(2^128) field axioms (comm/assoc/dist/Frob):    10000 / 10000 PASS
 GF(2^256) field axioms (comm/assoc/dist/Frob):    10000 / 10000 PASS
+GF(2^256) irreducibility & norm invertibility:    10000 / 10000 PASS (Tr(x^127)=1, Y^(2^128)=Y^1)
 Orthomorphism difference non-degeneracy:          10000 / 10000 PASS
 QuickSilver GF(2^128) 32-S-box VOLE check:        200 / 200 PASS
 QuickSilver GF(2^128) 1-bit corruption rejection: 200 / 200 (100.0%)

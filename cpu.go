@@ -243,6 +243,26 @@ func SelfTest() error {
 		return errors.New("areionpq: SelfTest GF128Mul identity/commutativity mismatch")
 	}
 
+	// 2b. GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127) non-degeneracy check
+	var one256, y256, wantY2, a256, b256 [32]byte
+	one256[0] = 1
+	y256[16] = 1
+	wantY2[15] = 0x80 // x^127
+	wantY2[16] = 1    // Y
+	copy(a256[0:16], a128[:])
+	copy(a256[16:32], b128[:])
+	copy(b256[0:16], b128[:])
+	copy(b256[16:32], a128[:])
+	defer func() {
+		Zeroize(a256[:])
+		Zeroize(b256[:])
+	}()
+	if GF256FieldMul(&y256, &y256) != wantY2 ||
+		GF256FieldMul(&a256, &one256) != a256 ||
+		GF256FieldMul(&a256, &b256) != GF256FieldMul(&b256, &a256) {
+		return errors.New("areionpq: SelfTest GF256FieldMul extension/commutativity mismatch")
+	}
+
 	// 3. 288-S-box witness extraction & verification check
 	var m, k1, k2 [32]byte
 	for i := 0; i < 32; i++ {

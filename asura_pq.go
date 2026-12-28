@@ -70,11 +70,13 @@ var (
 		lambda: 16, kBytes: 16, wBytes: 352, lBytes: 368, lExt: 384, tau: 13,
 		depths:  [32]int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8},
 		sigSize: FAESTAsura128sSigSize,
+		rootDom: "FAEST-ASURA-128S-ROOT",
 	}
 	faestAsuraParams128f = faestParams{
 		lambda: 16, kBytes: 16, wBytes: 352, lBytes: 368, lExt: 384, tau: 16,
 		depths:  [32]int{8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
 		sigSize: FAESTAsura128fSigSize,
+		rootDom: "FAEST-ASURA-128F-ROOT",
 	}
 	faestAsuraParams256s = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 352, lBytes: 384, lExt: 416, tau: 26,
@@ -84,6 +86,7 @@ var (
 			8, 8,
 		},
 		sigSize: FAESTAsura256sSigSize,
+		rootDom: "FAEST-ASURA-256S-ROOT",
 	}
 	faestAsuraParams256f = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 352, lBytes: 384, lExt: 416, tau: 32,
@@ -92,6 +95,7 @@ var (
 			8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
 		},
 		sigSize: FAESTAsura256fSigSize,
+		rootDom: "FAEST-ASURA-256F-ROOT",
 	}
 
 	faestAsuraDomTwk0 = [16]byte{'F', 'A', 'E', 'S', 'T', '-', 'A', 'S', 'U', 'R', 'A', '-', 'T', 'W', 'K', '0'}
@@ -334,7 +338,7 @@ type qsAsura256Workspace struct {
 }
 
 // faestAsuraEvalQuickSilver256 evaluates all 384 ASURA-256 S-box degree-2 gates
-// over the full quadratic extension GF(2^256) = GF(2^128)[Y]/(Y^2 + Y + 0x87).
+// over the quadratic extension field GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127).
 func faestAsuraEvalQuickSilver256(
 	p *faestParams,
 	mPub *[32]byte,
@@ -536,7 +540,7 @@ func faestAsuraSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	copy(seedCtx[canonSKLen+p.lambda:], msg)
 
 	rootBuf := &ws.rootBuf
-	kdfExpandBody(seedCtx, []byte("FAEST-ASURA-ROOT"), rootBuf[0:32+p.tau*p.lambda])
+	kdfExpandBody(seedCtx, []byte(p.rootDom), rootBuf[0:32+p.tau*p.lambda])
 	if heapSeedCtx {
 		clear(seedCtx)
 		runtime.KeepAlive(seedCtx)

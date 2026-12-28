@@ -99,7 +99,7 @@ func gf256FieldMulBody(out, a, b *[32]byte) {
 	dispatchGF128MulNoWipe(&p0, &a0, &b0)
 	dispatchGF128MulNoWipe(&p1, &a1, &b1)
 	dispatchGF128MulNoWipe(&pm, &ax, &bx)
-	alpha := [16]byte{0x87}
+	alpha := [16]byte{15: 0x80}
 	dispatchGF128MulNoWipe(&p1Alpha, &p1, &alpha)
 
 	for i := 0; i < 16; i++ {
@@ -129,8 +129,8 @@ func gf256FieldMulBody(out, a, b *[32]byte) {
 	runtime.KeepAlive(&p1Alpha)
 }
 
-// GF256FieldMul multiplies two 256-bit elements in the quadratic extension
-// GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + alpha) where alpha = x^7 + x^2 + x + 1 (0x87).
+// GF256FieldMul multiplies two 256-bit elements in the quadratic extension field
+// GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127) where alpha = x^127 (0x80 at byte 15, Tr(x^127) = 1).
 func GF256FieldMul(a, b *[32]byte) [32]byte {
 	var out [32]byte
 	preGrowSoftwareStack()
@@ -2283,6 +2283,7 @@ type faestParams struct {
 	depths  [32]int
 	isEM2   bool
 	sigSize int
+	rootDom string
 }
 
 var (
@@ -2291,12 +2292,14 @@ var (
 		depths:  [32]int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8},
 		isEM2:   false,
 		sigSize: FAEST128sSigSize,
+		rootDom: "FAEST-AREION-128S-ROOT",
 	}
 	faestParams128f = faestParams{
 		lambda: 16, kBytes: 16, wBytes: 288, lBytes: 304, lExt: 320, tau: 16,
 		depths:  [32]int{8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
 		isEM2:   false,
 		sigSize: FAEST128fSigSize,
+		rootDom: "FAEST-AREION-128F-ROOT",
 	}
 	faestParams256s = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 288, lBytes: 320, lExt: 352, tau: 26,
@@ -2307,6 +2310,7 @@ var (
 		},
 		isEM2:   false,
 		sigSize: FAEST256sSigSize,
+		rootDom: "FAEST-AREION-256S-ROOT",
 	}
 	faestParams256f = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 288, lBytes: 320, lExt: 352, tau: 32,
@@ -2316,6 +2320,7 @@ var (
 		},
 		isEM2:   false,
 		sigSize: FAEST256fSigSize,
+		rootDom: "FAEST-AREION-256F-ROOT",
 	}
 	faestParamsEM2256s = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 576, lBytes: 608, lExt: 640, tau: 26,
@@ -2326,6 +2331,7 @@ var (
 		},
 		isEM2:   true,
 		sigSize: FAESTEM2256sSigSize,
+		rootDom: "FAEST-AREION-EM2-256S-ROOT",
 	}
 	faestParamsEM2256f = faestParams{
 		lambda: 32, kBytes: 32, wBytes: 576, lBytes: 608, lExt: 640, tau: 32,
@@ -2335,6 +2341,7 @@ var (
 		},
 		isEM2:   true,
 		sigSize: FAESTEM2256fSigSize,
+		rootDom: "FAEST-AREION-EM2-256F-ROOT",
 	}
 )
 
@@ -2918,7 +2925,7 @@ func qsEvalBilinearConstraint256(
 	qsMul8(dMid, aSum, bSum)
 	qsReduceGF256Tags(pMid, dMid)
 
-	alpha := [16]byte{0x87}
+	alpha := [16]byte{15: 0x80}
 	var pHiAlpha [16]byte
 	var p0_256 [32]byte
 
@@ -3568,7 +3575,7 @@ func faestSignCoreBody(p *faestParams, sk, msg, optRand, sigOut []byte) {
 	copy(seedCtx[canonSKLen+p.lambda:], msg)
 
 	rootBuf := &ws.rootBuf
-	kdfExpandBody(seedCtx, []byte("FAEST-AREION-ROOT"), rootBuf[0:32+p.tau*p.lambda])
+	kdfExpandBody(seedCtx, []byte(p.rootDom), rootBuf[0:32+p.tau*p.lambda])
 	if heapSeedCtx {
 		clear(seedCtx)
 		runtime.KeepAlive(seedCtx)

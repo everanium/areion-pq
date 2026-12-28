@@ -41,9 +41,9 @@ Built on **[`everanium/areion`](https://github.com/everanium/areion)**; companio
 
 | Constant | Value | Description |
 | :--- | :---: | :--- |
-| `Version` | `"0.3.0"` | Semantic version string of `areion-pq` |
+| `Version` | `"0.4.0"` | Semantic version string of `areion-pq` |
 | `VersionMajor` | `0` | Major version number |
-| `VersionMinor` | `3` | Minor version number |
+| `VersionMinor` | `4` | Minor version number |
 | `VersionPatch` | `0` | Patch version number |
 | `BlockSize` | 16 | 128-bit AES / GF(2^128) block size in bytes |
 | `State256Size` | 32 | 256-bit Areion-256 / ASURA-256 block and state size in bytes |
@@ -134,7 +134,7 @@ Runtime CPU tier introspection and override (synchronized with the underlying `g
 | `SetTier(name string) error` | `error` | Overrides the active tier (`"auto"`, `"avx512"`, `"vaesavx2"`, `"vex"`, `"aesni"`, `"arm64"`, `"purego"`, plus aliases `"neon"`/`"sve"`/`"sve2"` and `"purec"`/`"scalar"`/`"gpr"`) and synchronizes `areion.SetTier`; also configurable at startup via `AREION_PQ_FORCE_TIER` |
 | `SetTierCode(id TierID) error` | `error` | Overrides the active tier by `TierID` (`TierAuto`..`TierARM64`) |
 | `UseHardwareAcceleration() bool` | `bool` | Reports whether hardware AES and carry-less multiplication acceleration is available and enabled (`TierCode() != TierPureGo`) |
-| `SelfTest() error` | `error` | Executes a power-on Known-Answer Self-Test across `areion.SelfTest()`, GF(2^8) degree-2 S-box identities, GF(2^128) multiplication, 288-byte / 576-byte / 352-byte witness extraction and verification (`ExtractWitness256`, `ExtractWitnessEM2_256`, `ExtractWitnessAsura256`), and both `TEM2SIV` and `AsuraSIV` AEAD roundtrips |
+| `SelfTest() error` | `error` | Executes a power-on Known-Answer Self-Test across `areion.SelfTest()`, GF(2^8) degree-2 S-box identities, GF(2^128) and GF(2^256) multiplication, 288-byte / 576-byte / 352-byte witness extraction and verification (`ExtractWitness256`, `ExtractWitnessEM2_256`, `ExtractWitnessAsura256`), and both `TEM2SIV` and `AsuraSIV` AEAD roundtrips |
 | `Zeroize(b []byte)` | — | Overwrites `b` with zeros and prevents dead-store elimination via `clear(b); runtime.KeepAlive(b)` |
 
 ---
@@ -154,7 +154,7 @@ Constant-time arithmetic in GF(2^8), GF(2^128), and GF(2^256), GF(2)-linear key 
 | `GF256AffineInv(s byte) byte` | GF(2)^8 (1 B) | Inverse AES affine map (`u = s ⊕ 0x63`, then inverse GF(2) matrix); maps `s = S(x)` to `y = GF256Inv(x)` |
 | `GF128Mul(a, b *[16]byte) [16]byte` | GF(2^128) (16 B) | Hardware-dispatched (`VPCLMULQDQ` / `PCLMULQDQ` / `PMULL`) product in GF(2)[x] / (x^128 + x^7 + x^2 + x + 1) (`0x87`) |
 | `GF128PolyMAC(a, b [][16]byte, chi *[16]byte) [16]byte` | GF(2^128) (16 B) | Hardware-dispatched Horner polynomial accumulation `acc = GF128Mul(acc, chi) ⊕ GF128Mul(a[i], b[i])` over `i = 0..min(len(a),len(b))-1` |
-| `GF256FieldMul(a, b *[32]byte) [32]byte` | GF(2^256) (32 B) | Karatsuba multiplication in the quadratic extension GF(2^128)[Y] / (Y^2 + Y + 0x87) |
+| `GF256FieldMul(a, b *[32]byte) [32]byte` | GF(2^256) (32 B) | Karatsuba multiplication in the quadratic extension field GF(2^128)[Y] / (Y^2 + Y + x^127) (Tr(x^127) = 1) |
 | `MulOrtho256(t, k *[32]byte) [32]byte` | 32 B → 32 B | 2-lane GF(2^128) public-tweak orthomorphism `(GF128Mul(T[0:16], K[0:16]), GF128Mul(T[16:32], K[16:32]))` |
 | `OrthoSigma256(k *[32]byte) [32]byte` | 32 B → 32 B | Fixed-key Feistel orthomorphism `sigma(K_L \|\| K_R) = K_R \|\| (K_L ⊕ K_R)` (`sigma^2 ⊕ sigma ⊕ id = 0`) |
 
@@ -183,7 +183,7 @@ Post-quantum zero-knowledge signature schemes built on three hardware-AES one-wa
 - **FAEST-Areion-EM2 (256s, 256f):** 20-round 2-round Even-Mansour relation `C = P2_256(P1_256(M ⊕ K1) ⊕ OrthoSigma256(K1)) ⊕ K1 ⊕ OrthoSigma256(K1)` with 576 committed S-box witness bytes (640 S-boxes total, 64 free S-boxes).
 - **FAEST-ASURA (128s, 128f, 256s, 256f):** 12-sub-round ASURA-256 tweakable block cipher relation `C = ASURA(K, T, M)` (`areion.AsuraEncryptOTF`) with 352 committed witness bytes (384 forward and inverse AES S-boxes total, 32 free S-boxes in sub-round 11). Public `(T, M)` are derived from `PK.seed` via domain-separated `AsuraEncryptOTF` Davies-Meyer calls (`"FAEST-ASURA-TWK0"`, `"FAEST-ASURA-MSG1"`). Category 1 (128s, 128f) expands the 16-byte key `k` to 32 bytes via the zero-gate byte rotation `rot5` (`K[0:16] = k`, `K[16+j] = k[(j+5)&15]`), eliminating all 208 kappa half-swap byte collisions across all 13 sub-rounds.
 
-QuickSilver polynomial authentication is evaluated over GF(2^128) for Category 1 (128s, 128f, 128-bit soundness) and over the quadratic extension field GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + 0x87) (via Karatsuba over `GF128Mul`) for Category 5 (256s, 256f, EM2-256s, EM2-256f, 256-bit soundness). During signing, the public OWF image `C` is always recomputed directly from `(K, PK.seed)` alongside witness extraction rather than read from the trailing 32 bytes of `sk`. Pass `optRand = nil` for deterministic signing or a random byte array to hedge against fault and side-channel attacks.
+QuickSilver polynomial authentication is evaluated over GF(2^128) for Category 1 (128s, 128f, 128-bit soundness) and over the quadratic extension field GF(2^256) = GF(2^128)[Y] / (Y^2 + Y + x^127) (Tr(x^127) = 1, via Karatsuba over `GF128Mul`) for Category 5 (256s, 256f, EM2-256s, EM2-256f, 256-bit soundness). During signing, the public OWF image `C` is always recomputed directly from `(K, PK.seed)` alongside witness extraction rather than read from the trailing 32 bytes of `sk`, and the 32-byte signature salt plus tau GGM tree root seeds are derived via `KDFExpand` under per-profile domain labels (`"FAEST-AREION-<PROFILE>-ROOT"` and `"FAEST-ASURA-<PROFILE>-ROOT"` across all 10 parameter sets). Pass `optRand = nil` for deterministic signing or a random byte array to hedge against fault and side-channel attacks.
 
 #### 4.1 FAEST-Areion and FAEST-Areion-EM2 Entry Points
 

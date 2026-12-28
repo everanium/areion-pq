@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/mlkem"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -23,7 +25,7 @@ var raceEnabled = func() bool {
 }()
 
 func TestVersionAndConstants(t *testing.T) {
-	if Version != "0.3.0" || VersionMajor != 0 || VersionMinor != 3 || VersionPatch != 0 {
+	if Version != "0.4.0" || VersionMajor != 0 || VersionMinor != 4 || VersionPatch != 0 {
 		t.Fatalf("unexpected version %s (%d.%d.%d)", Version, VersionMajor, VersionMinor, VersionPatch)
 	}
 	if BlockSize != 16 || State256Size != 32 || State512Size != 64 {
@@ -1979,4 +1981,521 @@ func TestCryptoSignerReaderFailure(t *testing.T) {
 			t.Fatalf("SLHDSAPrivateKey.Sign(%s) on short read = (%v, %v), want (nil, io.ErrUnexpectedEOF)", tc.variant, sig, err)
 		}
 	}
+}
+
+func gf128InvForTest(a *[16]byte) [16]byte {
+	// a^(2^128 - 2) in GF(2^128) via 127 squarings and 126 multiplications.
+	sq := GF128Mul(a, a)
+	acc := sq
+	for i := 1; i < 127; i++ {
+		sq = GF128Mul(&sq, &sq)
+		acc = GF128Mul(&acc, &sq)
+	}
+	return acc
+}
+
+func gf256FieldInvFermatForTest(z *[32]byte) [32]byte {
+	// z^(2^256 - 2) in GF(2^256) via 255 squarings and 254 multiplications.
+	sq := GF256FieldMul(z, z)
+	acc := sq
+	for i := 1; i < 255; i++ {
+		sq = GF256FieldMul(&sq, &sq)
+		acc = GF256FieldMul(&acc, &sq)
+	}
+	return acc
+}
+
+func gf256FieldInvNormForTest(t *testing.T, tier string, z *[32]byte) [32]byte {
+	t.Helper()
+	var a0, a1, alpha [16]byte
+	copy(a0[:], z[0:16])
+	copy(a1[:], z[16:32])
+	alpha[15] = 0x80 // x^127
+
+	// Norm N(a0 + a1*Y) = a0^2 ^ (a0 * a1) ^ (x^127 * a1^2) in GF(2^128).
+	a0Sq := GF128Mul(&a0, &a0)
+	a0a1 := GF128Mul(&a0, &a1)
+	a1Sq := GF128Mul(&a1, &a1)
+	alphaA1Sq := GF128Mul(&alpha, &a1Sq)
+	var norm [16]byte
+	for i := 0; i < 16; i++ {
+		norm[i] = a0Sq[i] ^ a0a1[i] ^ alphaA1Sq[i]
+	}
+	if norm == ([16]byte{}) {
+		t.Fatalf("[%s] non-zero GF(2^256) element %x produced zero GF(2^128) norm", tier, *z)
+	}
+	normInv := gf128InvForTest(&norm)
+
+	// Frobenius conjugate z^(2^128) = (a0 ^ a1) + a1*Y; z^-1 = z^(2^128) * norm^-1.
+	var conj0 [16]byte
+	for i := 0; i < 16; i++ {
+		conj0[i] = a0[i] ^ a1[i]
+	}
+	inv0 := GF128Mul(&conj0, &normInv)
+	inv1 := GF128Mul(&a1, &normInv)
+	var inv [32]byte
+	copy(inv[0:16], inv0[:])
+	copy(inv[16:32], inv1[:])
+	return inv
+}
+
+func TestGF256FieldIrreducibility(t *testing.T) {
+	orig := Tier()
+	defer func() { _ = SetTier(orig) }()
+
+	var zero128, one128, alpha128 [16]byte
+	one128[0] = 0x01
+	alpha128[15] = 0x80 // x^127
+
+	var zero256, one256, y256, yPlusOne256, alpha256 [32]byte
+	one256[0] = 0x01
+	y256[16] = 0x01
+	yPlusOne256[0] = 0x01
+	yPlusOne256[16] = 0x01
+	alpha256[15] = 0x80
+
+	// Boundary element z = (0xe5da5595ee970b88929959ae766bf512, 1) in little-endian GF(2^128) polynomial encoding.
+	var zBoundaryLE, zBoundaryBE, zAlphaLo, zAlphaHi [32]byte
+	binary.LittleEndian.PutUint64(zBoundaryLE[0:8], 0x929959ae766bf512)
+	binary.LittleEndian.PutUint64(zBoundaryLE[8:16], 0xe5da5595ee970b88)
+	zBoundaryLE[16] = 0x01
+
+	binary.BigEndian.PutUint64(zBoundaryBE[0:8], 0xe5da5595ee970b88)
+	binary.BigEndian.PutUint64(zBoundaryBE[8:16], 0x929959ae766bf512)
+	zBoundaryBE[16] = 0x01
+
+	zAlphaLo[15] = 0x80
+	zAlphaLo[16] = 0x01
+	zAlphaHi[0] = 0x01
+	zAlphaHi[31] = 0x80
+
+	candidates := [][32]byte{
+		one256,
+		y256,
+		yPlusOne256,
+		alpha256,
+		zBoundaryLE,
+		zBoundaryBE,
+		zAlphaLo,
+		zAlphaHi,
+	}
+	s := uint32(0x47463235)
+	for k := 0; k < 16; k++ {
+		var rnd [32]byte
+		for i := range rnd {
+			s = s*1664525 + 1013904223
+			rnd[i] = byte(s>>24) ^ byte(k*19+i*7)
+		}
+		if k%2 == 0 {
+			clear(rnd[16:32])
+			rnd[16] = 0x01
+		}
+		if rnd != zero256 {
+			candidates = append(candidates, rnd)
+		}
+	}
+
+	// Deterministic GF256FieldMul KAT check across all hardware tiers.
+	var katA, katB [32]byte
+	for i := range katA {
+		katA[i] = byte((uint(i)*37 + uint(0x0C)*13 + 0x5a) & 0xFF)
+		katB[i] = byte((uint(i)*37 + uint(0x0D)*13 + 0x5a) & 0xFF)
+	}
+	wantKATBytes, err := hex.DecodeString("595ee569051edc615cd97b6f0c97896cce610b7ec55d73680ba3165d485f95cf")
+	if err != nil || len(wantKATBytes) != 32 {
+		t.Fatalf("invalid GF256FieldMul KAT literal: %v", err)
+	}
+	var wantKAT [32]byte
+	copy(wantKAT[:], wantKATBytes)
+
+	for _, tier := range AvailableTiers() {
+		if err := SetTier(tier); err != nil {
+			t.Fatalf("SetTier(%s): %v", tier, err)
+		}
+
+		if gotKAT := GF256FieldMul(&katA, &katB); gotKAT != wantKAT {
+			t.Fatalf("[%s] GF256FieldMul KAT mismatch:\ngot  %x\nwant %x", tier, gotKAT, wantKAT)
+		}
+
+		// 1. Absolute trace Tr_(GF(2^128)/GF(2))(x^127) == 1.
+		var tr [16]byte
+		cur128 := alpha128
+		for i := 0; i < 128; i++ {
+			for b := 0; b < 16; b++ {
+				tr[b] ^= cur128[b]
+			}
+			cur128 = GF128Mul(&cur128, &cur128)
+		}
+		if tr != one128 || tr == zero128 {
+			t.Fatalf("[%s] Tr(x^127) = %x, want %x", tier, tr, one128)
+		}
+		if cur128 != alpha128 {
+			t.Fatalf("[%s] (x^127)^(2^128) = %x, want %x", tier, cur128, alpha128)
+		}
+
+		// 2. Defining relation Y^2 ^ Y == x^127.
+		ySq := GF256FieldMul(&y256, &y256)
+		var ySqXorY [32]byte
+		for i := 0; i < 32; i++ {
+			ySqXorY[i] = ySq[i] ^ y256[i]
+		}
+		if ySqXorY != alpha256 {
+			t.Fatalf("[%s] Y^2 ^ Y = %x, want %x", tier, ySqXorY, alpha256)
+		}
+
+		// 3. Frobenius automorphism Y^(2^128) == Y ^ 1 and Y^(2^256) == Y.
+		frob := y256
+		for i := 0; i < 128; i++ {
+			frob = GF256FieldMul(&frob, &frob)
+		}
+		if frob != yPlusOne256 {
+			t.Fatalf("[%s] Y^(2^128) = %x, want %x", tier, frob, yPlusOne256)
+		}
+		frob2 := frob
+		for i := 0; i < 128; i++ {
+			frob2 = GF256FieldMul(&frob2, &frob2)
+		}
+		if frob2 != y256 {
+			t.Fatalf("[%s] Y^(2^256) = %x, want %x", tier, frob2, y256)
+		}
+
+		// 4. Non-zero norm, absence of zero divisors z * (z ^ 1) != 0, and exact invertibility.
+		for idx, z := range candidates {
+			invNorm := gf256FieldInvNormForTest(t, tier, &z)
+			if idx < 8 {
+				invFermat := gf256FieldInvFermatForTest(&z)
+				if invFermat != invNorm {
+					t.Fatalf("[%s] candidate %d Fermat inverse %x != norm inverse %x", tier, idx, invFermat, invNorm)
+				}
+			}
+			if prod := GF256FieldMul(&z, &invNorm); prod != one256 {
+				t.Fatalf("[%s] candidate %d GF256FieldMul(z, zInv) = %x, want 1", tier, idx, prod)
+			}
+			if prod := GF256FieldMul(&invNorm, &z); prod != one256 {
+				t.Fatalf("[%s] candidate %d GF256FieldMul(zInv, z) = %x, want 1", tier, idx, prod)
+			}
+			if z != zero256 && z != one256 {
+				var zXorOne [32]byte
+				zXorOne = z
+				zXorOne[0] ^= 0x01
+				if prod := GF256FieldMul(&z, &zXorOne); prod == zero256 {
+					t.Fatalf("[%s] zero-divisor failure: z * (z ^ 1) == 0 for candidate %d (%x)", tier, idx, z)
+				}
+			}
+		}
+	}
+}
+
+func TestFAESTCrossProfileDomainSeparation(t *testing.T) {
+	orig := Tier()
+	defer func() { _ = SetTier(orig) }()
+
+	tiers := AvailableTiers()
+	if testing.Short() {
+		tiers = []string{orig}
+	}
+	for _, tier := range tiers {
+		if err := SetTier(tier); err != nil {
+			t.Fatalf("SetTier(%q): %v", tier, err)
+		}
+		testFAESTCrossProfileDomainSeparationAtTier(t)
+	}
+}
+
+func testFAESTCrossProfileDomainSeparationAtTier(t *testing.T) {
+
+	var seed32 [32]byte
+	var seed64 [64]byte
+	for i := range seed32 {
+		seed32[i] = byte(0x31 + i*7)
+	}
+	for i := range seed64 {
+		seed64[i] = byte(0x53 + i*5)
+	}
+	msg := []byte("FAEST per-profile root-seed KDF domain separation verification message")
+
+	// 1. Category-1 profiles under identical raw secret key material, identical msg, and nil vs all-zero optRand.
+	pkAreion128s, skAreion128s := FAESTKeygen128s(&seed32)
+	pkAreion128f, skAreion128f := FAESTKeygen128f(&seed32)
+	pkAsura128s, skAsura128s := FAESTAsuraKeygen128s(&seed32)
+	pkAsura128f, skAsura128f := FAESTAsuraKeygen128f(&seed32)
+	if pkAreion128s != pkAreion128f || skAreion128s != skAreion128f {
+		t.Fatal("Category-1 FAEST-Areion keygen mismatch between 128s and 128f")
+	}
+	if pkAsura128s != pkAsura128f || skAsura128s != skAsura128f {
+		t.Fatal("Category-1 FAEST-ASURA keygen mismatch between 128s and 128f")
+	}
+
+	// Pass the exact same raw 64-byte sk buffer (shared K || PK.seed prefix; canonical cPub is recomputed per profile).
+	rawSK128 := skAreion128s
+	var zeroOpt16 [16]byte
+
+	sigA128sNil := FAESTSign128s(&rawSK128, msg, nil)
+	sigA128fNil := FAESTSign128f(&rawSK128, msg, nil)
+	sigS128sNil := FAESTAsuraSign128s(&rawSK128, msg, nil)
+	sigS128fNil := FAESTAsuraSign128f(&rawSK128, msg, nil)
+
+	sigA128sZero := FAESTSign128s(&rawSK128, msg, &zeroOpt16)
+	sigA128fZero := FAESTSign128f(&rawSK128, msg, &zeroOpt16)
+	sigS128sZero := FAESTAsuraSign128s(&rawSK128, msg, &zeroOpt16)
+	sigS128fZero := FAESTAsuraSign128f(&rawSK128, msg, &zeroOpt16)
+
+	if sigA128sNil != sigA128sZero || sigA128fNil != sigA128fZero ||
+		sigS128sNil != sigS128sZero || sigS128fNil != sigS128fZero {
+		t.Fatal("Category-1 nil optRand did not match explicit all-zero optRand")
+	}
+	if !FAESTVerify128s(&pkAreion128s, msg, &sigA128sNil) {
+		t.Fatal("FAESTVerify128s rejected valid signature")
+	}
+	if !FAESTVerify128f(&pkAreion128f, msg, &sigA128fNil) {
+		t.Fatal("FAESTVerify128f rejected valid signature")
+	}
+	if !FAESTAsuraVerify128s(&pkAsura128s, msg, &sigS128sNil) {
+		t.Fatal("FAESTAsuraVerify128s rejected valid signature")
+	}
+	if !FAESTAsuraVerify128f(&pkAsura128f, msg, &sigS128fNil) {
+		t.Fatal("FAESTAsuraVerify128f rejected valid signature")
+	}
+
+	cat1Names := []string{
+		"FAEST-Areion-128s",
+		"FAEST-Areion-128f",
+		"FAEST-ASURA-128s",
+		"FAEST-ASURA-128f",
+	}
+	cat1Salts := [][32]byte{
+		*(*[32]byte)(sigA128sNil[0:32]),
+		*(*[32]byte)(sigA128fNil[0:32]),
+		*(*[32]byte)(sigS128sNil[0:32]),
+		*(*[32]byte)(sigS128fNil[0:32]),
+	}
+	for i := 0; i < len(cat1Salts); i++ {
+		for j := i + 1; j < len(cat1Salts); j++ {
+			if cat1Salts[i] == cat1Salts[j] {
+				t.Fatalf("Category-1 salt collision between %s and %s: %x", cat1Names[i], cat1Names[j], cat1Salts[i])
+			}
+		}
+	}
+
+	// 2. Category-5 profiles under identical raw secret key material, identical msg, and nil vs all-zero optRand.
+	pkAreion256s, skAreion256s := FAESTKeygen256s(&seed64)
+	pkAreion256f, skAreion256f := FAESTKeygen256f(&seed64)
+	pkEM2256s, skEM2256s := FAESTEM2Keygen256s(&seed64)
+	pkEM2256f, skEM2256f := FAESTEM2Keygen256f(&seed64)
+	pkAsura256s, skAsura256s := FAESTAsuraKeygen256s(&seed64)
+	pkAsura256f, skAsura256f := FAESTAsuraKeygen256f(&seed64)
+	if pkAreion256s != pkAreion256f || skAreion256s != skAreion256f {
+		t.Fatal("Category-5 FAEST-Areion keygen mismatch between 256s and 256f")
+	}
+	if pkEM2256s != pkEM2256f || skEM2256s != skEM2256f {
+		t.Fatal("Category-5 FAEST-Areion-EM2 keygen mismatch between 256s and 256f")
+	}
+	if pkAsura256s != pkAsura256f || skAsura256s != skAsura256f {
+		t.Fatal("Category-5 FAEST-ASURA keygen mismatch between 256s and 256f")
+	}
+
+	rawSK256 := skAreion256s
+	var zeroOpt32 [32]byte
+
+	sigA256sNil := FAESTSign256s(&rawSK256, msg, nil)
+	sigA256fNil := FAESTSign256f(&rawSK256, msg, nil)
+	sigEM2sNil := FAESTEM2Sign256s(&rawSK256, msg, nil)
+	sigEM2fNil := FAESTEM2Sign256f(&rawSK256, msg, nil)
+	sigS256sNil := FAESTAsuraSign256s(&rawSK256, msg, nil)
+	sigS256fNil := FAESTAsuraSign256f(&rawSK256, msg, nil)
+
+	sigA256sZero := FAESTSign256s(&rawSK256, msg, &zeroOpt32)
+	sigA256fZero := FAESTSign256f(&rawSK256, msg, &zeroOpt32)
+	sigEM2sZero := FAESTEM2Sign256s(&rawSK256, msg, &zeroOpt32)
+	sigEM2fZero := FAESTEM2Sign256f(&rawSK256, msg, &zeroOpt32)
+	sigS256sZero := FAESTAsuraSign256s(&rawSK256, msg, &zeroOpt32)
+	sigS256fZero := FAESTAsuraSign256f(&rawSK256, msg, &zeroOpt32)
+
+	if sigA256sNil != sigA256sZero || sigA256fNil != sigA256fZero ||
+		sigEM2sNil != sigEM2sZero || sigEM2fNil != sigEM2fZero ||
+		sigS256sNil != sigS256sZero || sigS256fNil != sigS256fZero {
+		t.Fatal("Category-5 nil optRand did not match explicit all-zero optRand")
+	}
+	if !FAESTVerify256s(&pkAreion256s, msg, &sigA256sNil) {
+		t.Fatal("FAESTVerify256s rejected valid signature")
+	}
+	if !FAESTVerify256f(&pkAreion256f, msg, &sigA256fNil) {
+		t.Fatal("FAESTVerify256f rejected valid signature")
+	}
+	if !FAESTEM2Verify256s(&pkEM2256s, msg, &sigEM2sNil) {
+		t.Fatal("FAESTEM2Verify256s rejected valid signature")
+	}
+	if !FAESTEM2Verify256f(&pkEM2256f, msg, &sigEM2fNil) {
+		t.Fatal("FAESTEM2Verify256f rejected valid signature")
+	}
+	if !FAESTAsuraVerify256s(&pkAsura256s, msg, &sigS256sNil) {
+		t.Fatal("FAESTAsuraVerify256s rejected valid signature")
+	}
+	if !FAESTAsuraVerify256f(&pkAsura256f, msg, &sigS256fNil) {
+		t.Fatal("FAESTAsuraVerify256f rejected valid signature")
+	}
+
+	cat5Names := []string{
+		"FAEST-Areion-256s",
+		"FAEST-Areion-256f",
+		"FAEST-Areion-EM2-256s",
+		"FAEST-Areion-EM2-256f",
+		"FAEST-ASURA-256s",
+		"FAEST-ASURA-256f",
+	}
+	cat5Salts := [][32]byte{
+		*(*[32]byte)(sigA256sNil[0:32]),
+		*(*[32]byte)(sigA256fNil[0:32]),
+		*(*[32]byte)(sigEM2sNil[0:32]),
+		*(*[32]byte)(sigEM2fNil[0:32]),
+		*(*[32]byte)(sigS256sNil[0:32]),
+		*(*[32]byte)(sigS256fNil[0:32]),
+	}
+	for i := 0; i < len(cat5Salts); i++ {
+		for j := i + 1; j < len(cat5Salts); j++ {
+			if cat5Salts[i] == cat5Salts[j] {
+				t.Fatalf("Category-5 salt collision between %s and %s: %x", cat5Names[i], cat5Names[j], cat5Salts[i])
+			}
+		}
+	}
+
+	allNames := append(append([]string(nil), cat1Names...), cat5Names...)
+	allSalts := append(append([][32]byte(nil), cat1Salts...), cat5Salts...)
+	for i := 0; i < len(allSalts); i++ {
+		for j := i + 1; j < len(allSalts); j++ {
+			if allSalts[i] == allSalts[j] {
+				t.Fatalf("Cross-category salt collision between %s and %s: %x", allNames[i], allNames[j], allSalts[i])
+			}
+		}
+	}
+
+	testFAESTDeterministicKATDigestsAtTier(t)
+}
+
+//go:noinline
+func testFAESTDeterministicKATDigestsAtTier(t *testing.T) {
+	// 3. Deterministic KAT digests across all 10 Track-1 FAEST parameter sets.
+	fillKAT := func(buf []byte, seed byte) {
+		for i := range buf {
+			buf[i] = byte((uint(i)*37 + uint(seed)*13 + 0x5a) & 0xFF)
+		}
+	}
+	checkKAT := func(name string, sig []byte, wantSaltHex, wantSHA256Hex string, ok bool) {
+		t.Helper()
+		if !ok {
+			t.Fatalf("%s deterministic KAT signature failed verification", name)
+		}
+		if gotSalt := hex.EncodeToString(sig[0:32]); gotSalt != wantSaltHex {
+			t.Fatalf("%s KAT salt mismatch:\ngot  %s\nwant %s", name, gotSalt, wantSaltHex)
+		}
+		sum := sha256.Sum256(sig)
+		if gotSHA := hex.EncodeToString(sum[:]); gotSHA != wantSHA256Hex {
+			t.Fatalf("%s KAT SHA-256 mismatch:\ngot  %s\nwant %s", name, gotSHA, wantSHA256Hex)
+		}
+	}
+
+	var kSeed32, kOpt32 [32]byte
+	var kSeed64 [64]byte
+	var kOpt16 [16]byte
+	var kMsg33 [33]byte
+
+	fillKAT(kSeed32[:], 0x20)
+	fillKAT(kMsg33[:], 0x21)
+	fillKAT(kOpt16[:], 0x22)
+	pk128s, sk128s := FAESTKeygen128s(&kSeed32)
+	s128s := FAESTSign128s(&sk128s, kMsg33[:], &kOpt16)
+	checkKAT("FAEST-Areion-128s", s128s[:],
+		"acd7b0498bd36c12767bc07b17cde8a29f1d0b9bfda2f49e4cfa955611225c1d",
+		"c80f3c231e320a1460a056846f42c465f9b64068993d64ede992d2c033489247",
+		FAESTVerify128s(&pk128s, kMsg33[:], &s128s))
+
+	fillKAT(kSeed32[:], 0x23)
+	fillKAT(kMsg33[:], 0x24)
+	fillKAT(kOpt16[:], 0x25)
+	pk128f, sk128f := FAESTKeygen128f(&kSeed32)
+	s128f := FAESTSign128f(&sk128f, kMsg33[:], &kOpt16)
+	checkKAT("FAEST-Areion-128f", s128f[:],
+		"a3cf34a5db805341cd082a422261dc0d9a96cf18784a0124fc0971c19e5b1ef2",
+		"17381c1585a7e64b2b56bf0264d12cd1c1614cd09e017329906e43fe9973585f",
+		FAESTVerify128f(&pk128f, kMsg33[:], &s128f))
+
+	fillKAT(kSeed64[:], 0x26)
+	fillKAT(kMsg33[:], 0x27)
+	fillKAT(kOpt32[:], 0x28)
+	pk256s, sk256s := FAESTKeygen256s(&kSeed64)
+	s256s := FAESTSign256s(&sk256s, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-Areion-256s", s256s[:],
+		"d0a62a0aa2d0e54f97375a28e0070db4a1c9c662c192f67713adeac65210fecb",
+		"c98bbbbb80efd1d8e96ebc0ae753e0e1eff72ddf53a1ae4a011332d5107dbd47",
+		FAESTVerify256s(&pk256s, kMsg33[:], &s256s))
+
+	fillKAT(kSeed64[:], 0x29)
+	fillKAT(kMsg33[:], 0x2A)
+	fillKAT(kOpt32[:], 0x2B)
+	pk256f, sk256f := FAESTKeygen256f(&kSeed64)
+	s256f := FAESTSign256f(&sk256f, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-Areion-256f", s256f[:],
+		"9c8f4fa8644cd315b71b2314b671fbad0f1c797f5c4898c3524db3a66370b5b4",
+		"cde0e06fc049b547b8aade2e8ead391d52e501ecd1ed0541d15a5ad563550fa3",
+		FAESTVerify256f(&pk256f, kMsg33[:], &s256f))
+
+	fillKAT(kSeed64[:], 0x2C)
+	fillKAT(kMsg33[:], 0x2D)
+	fillKAT(kOpt32[:], 0x2E)
+	pkEM2s, skEM2s := FAESTEM2Keygen256s(&kSeed64)
+	sEM2s := FAESTEM2Sign256s(&skEM2s, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-Areion-EM2-256s", sEM2s[:],
+		"aa63e681dec4908367e0ac1a4ec9b1e121c18a300c747afc5b23e3d9d101a17b",
+		"09bc3fe2dac3397e018e67000b42fa265ab61d1f16551b44a8590b5796dbe2fd",
+		FAESTEM2Verify256s(&pkEM2s, kMsg33[:], &sEM2s))
+
+	fillKAT(kSeed64[:], 0x2F)
+	fillKAT(kMsg33[:], 0x30)
+	fillKAT(kOpt32[:], 0x31)
+	pkEM2f, skEM2f := FAESTEM2Keygen256f(&kSeed64)
+	sEM2f := FAESTEM2Sign256f(&skEM2f, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-Areion-EM2-256f", sEM2f[:],
+		"d43fd63ea3f6f9c4328e6b474b93ef138025814ffa4866bdec0a262d8ca24fc8",
+		"62efc9b67af8ed07f8940f3433ce7530a1b2a6c535e4fafbac9edcc192d75ba6",
+		FAESTEM2Verify256f(&pkEM2f, kMsg33[:], &sEM2f))
+
+	fillKAT(kSeed32[:], 0x83)
+	fillKAT(kMsg33[:], 0x84)
+	fillKAT(kOpt16[:], 0x85)
+	pkAs128s, skAs128s := FAESTAsuraKeygen128s(&kSeed32)
+	sAs128s := FAESTAsuraSign128s(&skAs128s, kMsg33[:], &kOpt16)
+	checkKAT("FAEST-ASURA-128s", sAs128s[:],
+		"e2797070d42cd6415bb2283c04d16198cc9f60891229c5313fe3ad84c8b570cb",
+		"970bd29b44c1f8b3a1979a177b2d043074941a02fab44e34333f2699c613a379",
+		FAESTAsuraVerify128s(&pkAs128s, kMsg33[:], &sAs128s))
+
+	fillKAT(kSeed32[:], 0x86)
+	fillKAT(kMsg33[:], 0x87)
+	fillKAT(kOpt16[:], 0x88)
+	pkAs128f, skAs128f := FAESTAsuraKeygen128f(&kSeed32)
+	sAs128f := FAESTAsuraSign128f(&skAs128f, kMsg33[:], &kOpt16)
+	checkKAT("FAEST-ASURA-128f", sAs128f[:],
+		"272fe61f0e8a9455a38cdc12f83675bf39d6fa7685edbff8d5bfef398d28f426",
+		"6a9d277e0be3c1c740dcafdb68404283536da541388db89ada3235a0267b6178",
+		FAESTAsuraVerify128f(&pkAs128f, kMsg33[:], &sAs128f))
+
+	fillKAT(kSeed64[:], 0x89)
+	fillKAT(kMsg33[:], 0x8A)
+	fillKAT(kOpt32[:], 0x8B)
+	pkAs256s, skAs256s := FAESTAsuraKeygen256s(&kSeed64)
+	sAs256s := FAESTAsuraSign256s(&skAs256s, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-ASURA-256s", sAs256s[:],
+		"939c1e64e4cb24d6631fd0339aca094ef0008b5ec50de0bc32b06796cd0df3e5",
+		"4351c8d959ea2b0ffa2b2f9f9623e006d665b43eb70cdcd52835f19533db41c9",
+		FAESTAsuraVerify256s(&pkAs256s, kMsg33[:], &sAs256s))
+
+	fillKAT(kSeed64[:], 0x8C)
+	fillKAT(kMsg33[:], 0x8D)
+	fillKAT(kOpt32[:], 0x8E)
+	pkAs256f, skAs256f := FAESTAsuraKeygen256f(&kSeed64)
+	sAs256f := FAESTAsuraSign256f(&skAs256f, kMsg33[:], &kOpt32)
+	checkKAT("FAEST-ASURA-256f", sAs256f[:],
+		"405da7430e7a7293dc7b5d263acd75f5cdc5e63aac266a8d605a6523d8afb6bc",
+		"3e0ab10c65ea9e29620dec014e23eb534af8abc506a75c35d2e959c7f98f832b",
+		FAESTAsuraVerify256f(&pkAs256f, kMsg33[:], &sAs256f))
 }

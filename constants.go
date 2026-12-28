@@ -1,9 +1,9 @@
 package areionpq
 
 const (
-	Version      = "0.3.0"
+	Version      = "0.4.0"
 	VersionMajor = 0
-	VersionMinor = 3
+	VersionMinor = 4
 	VersionPatch = 0
 
 	// Finite-field & witness sizes
